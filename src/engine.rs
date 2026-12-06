@@ -189,12 +189,18 @@ impl DecisionEngine {
 
         // 3. Hardware DDC brightness curve
         let ddc_user_active = cfg.ddc.enabled && matches!(self.ddc_mode, DdcMode::Auto);
-        let ddc_active = ddc_user_active && !(input.auto_paused && cfg.pause.freeze_ddc_on_pause);
-
-        let brightness_factor =
-            compute_brightness_factor(input.solar_elevation_deg, input.estimated_lux, cfg);
-        let global_brightness_pct =
-            compute_global_brightness(input.solar_elevation_deg, input.estimated_lux, cfg);
+        let (ddc_active, brightness_factor, global_brightness_pct) =
+            if input.auto_paused && cfg.pause.boost_ddc_on_pause && ddc_user_active {
+                (true, 1.0, cfg.ddc.sunny_brightness)
+            } else {
+                let active =
+                    ddc_user_active && !(input.auto_paused && cfg.pause.freeze_ddc_on_pause);
+                let factor =
+                    compute_brightness_factor(input.solar_elevation_deg, input.estimated_lux, cfg);
+                let pct =
+                    compute_global_brightness(input.solar_elevation_deg, input.estimated_lux, cfg);
+                (active, factor, pct)
+            };
 
         EngineDecision {
             theme: self.theme,
@@ -615,9 +621,9 @@ mod tests {
     }
 
     #[test]
-    fn auto_pause_restores_6500k_and_freezes_ddc() {
+    fn auto_pause_restores_6500k_and_boosts_or_freezes_ddc() {
         let mut engine = DecisionEngine::new();
-        let cfg = Config::default();
+        let mut cfg = Config::default();
 
         let night = engine.evaluate(
             &EvalInput {
@@ -631,8 +637,10 @@ mod tests {
         );
         assert_eq!(night.target_kelvin, 2100);
         assert!(night.ddc_active);
+        assert_eq!(night.brightness_factor, 0.0);
 
-        let paused = engine.evaluate(
+        // Default (boost_ddc_on_pause = true): restores 6500K and boosts brightness to 1.0 (Day Max)
+        let boosted = engine.evaluate(
             &EvalInput {
                 utc_now: utc(1, 5),
                 local_time: local(2, 5),
@@ -642,9 +650,27 @@ mod tests {
             },
             &cfg,
         );
-        assert_eq!(paused.target_kelvin, 6500);
-        assert!(!paused.ddc_active);
-        assert!(paused.blue_light_paused);
+        assert_eq!(boosted.target_kelvin, 6500);
+        assert!(boosted.ddc_active);
+        assert_eq!(boosted.brightness_factor, 1.0);
+        assert_eq!(boosted.global_brightness_pct, cfg.ddc.sunny_brightness);
+        assert!(boosted.blue_light_paused);
+
+        // With boost disabled and freeze enabled: freezes DDC updates
+        cfg.pause.boost_ddc_on_pause = false;
+        let frozen = engine.evaluate(
+            &EvalInput {
+                utc_now: utc(1, 10),
+                local_time: local(2, 10),
+                solar_elevation_deg: -15.0,
+                estimated_lux: 0.0,
+                auto_paused: true,
+            },
+            &cfg,
+        );
+        assert_eq!(frozen.target_kelvin, 6500);
+        assert!(!frozen.ddc_active);
+        assert!(frozen.blue_light_paused);
     }
 
     #[test]

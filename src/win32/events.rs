@@ -1153,7 +1153,7 @@ unsafe extern "system" fn wnd_proc(
             let was_paused = app.last_pause_reason.is_paused();
             let decision = app.evaluate_now(true);
             let now_paused = app.last_pause_reason.is_paused();
-            if was_paused && !now_paused && decision.ddc_active {
+            if was_paused != now_paused && decision.ddc_active {
                 let targets = app.collect_ddc_targets(
                     decision.global_brightness_pct,
                     decision.brightness_factor,

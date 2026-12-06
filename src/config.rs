@@ -50,7 +50,8 @@ min_kelvin_delta = 30                  # Throttle gamma LUT updates during track
 [pause]
 pause_on_fullscreen = true             # Pause filter on fullscreen/D3D/borderless apps
 pause_on_game_paths = true             # Pause when active window runs from Steam/Epic/GOG/Riot/Xbox etc.
-freeze_ddc_on_pause = true             # Freeze DDC brightness updates while paused
+boost_ddc_on_pause = true              # Boost DDC brightness to Day Max (100%) during games/fullscreen
+freeze_ddc_on_pause = true             # Freeze DDC updates when boost_ddc_on_pause = false
 excluded_processes = ["Photoshop.exe", "Lightroom.exe", "Resolve.exe"]
 
 [ddc]
@@ -148,6 +149,7 @@ pub struct CircadianConfig {
 pub struct PauseConfig {
     pub pause_on_fullscreen: bool,
     pub pause_on_game_paths: bool,
+    pub boost_ddc_on_pause: bool,
     pub freeze_ddc_on_pause: bool,
     pub excluded_processes: Vec<String>,
     pub excluded_path_fragments: Vec<String>,
@@ -245,6 +247,7 @@ impl Default for PauseConfig {
         Self {
             pause_on_fullscreen: true,
             pause_on_game_paths: true,
+            boost_ddc_on_pause: true,
             freeze_ddc_on_pause: true,
             excluded_processes: vec![
                 "Photoshop.exe".to_string(),

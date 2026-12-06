@@ -1,7 +1,7 @@
 //! Per-monitor 16-bit Gamma LUT blue-light filter, HDR bypass, smooth ramp,
 //! and guaranteed original-LUT restoration on exit, session end, or panic.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::sync::{Mutex, OnceLock};
 
@@ -40,9 +40,24 @@ impl Default for GammaRamp {
 /// Process-wide store of original calibration LUTs keyed by `gdi_device_name` (`\\.\DISPLAYx`),
 /// used for guaranteed restoration on normal exit, `WM_ENDSESSION`, and `std::panic::set_hook`.
 static ORIGINAL_RAMPS: OnceLock<Mutex<HashMap<String, GammaRamp>>> = OnceLock::new();
+static GAMMA_WARNED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 
 fn original_ramps() -> &'static Mutex<HashMap<String, GammaRamp>> {
     ORIGINAL_RAMPS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn gamma_warned() -> &'static Mutex<HashSet<String>> {
+    GAMMA_WARNED.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// Clamps RGB multipliers to `>= 0.51` so stock Windows GDI (`SetDeviceGammaRamp`
+/// without `GdiIcmGammaRangeSet=256`) accepts the LUT without rejecting it.
+pub fn clamp_gdi_safe_rgb(mult: (f64, f64, f64)) -> (f64, f64, f64) {
+    (
+        mult.0.clamp(0.51, 1.0),
+        mult.1.clamp(0.51, 1.0),
+        mult.2.clamp(0.51, 1.0),
+    )
 }
 
 struct DcGuard(HDC);
@@ -133,7 +148,6 @@ pub fn apply_kelvin_to_displays(displays: &[DisplayInfo], kelvin: u32) {
             .and_then(|g| g.get(&d.gdi_device_name).cloned())
             .unwrap_or_default();
 
-        let target = multiply_ramp(&base, mult);
         let Some(dc) = create_display_dc(&d.gdi_device_name) else {
             log::warn!(
                 "CreateDCW failed applying gamma to {} (err {})",
@@ -143,16 +157,48 @@ pub fn apply_kelvin_to_displays(displays: &[DisplayInfo], kelvin: u32) {
             continue;
         };
 
+        let target = multiply_ramp(&base, mult);
         // SAFETY: `dc.0` is a valid display DC and `target` is `#[repr(C)]` `WORD[3][256]`.
-        let ok =
+        let mut ok =
             unsafe { SetDeviceGammaRamp(dc.0, (&target as *const GammaRamp).cast::<c_void>()) };
+
         if ok == 0 {
-            log::warn!(
-                "SetDeviceGammaRamp failed for {} at {}K (err {})",
-                d.friendly_name,
-                kelvin,
-                last_os_error()
-            );
+            // Stock Windows GDI rejects ramps with channel multipliers < 0.50 unless
+            // `GdiIcmGammaRangeSet=256` is configured; retry with GDI-safe 0.51 floor.
+            let safe_mult = clamp_gdi_safe_rgb(mult);
+            if safe_mult != mult {
+                let safe_target = multiply_ramp(&base, safe_mult);
+                // SAFETY: Valid DC and `GammaRamp` layout.
+                ok = unsafe {
+                    SetDeviceGammaRamp(dc.0, (&safe_target as *const GammaRamp).cast::<c_void>())
+                };
+            }
+            if ok == 0 {
+                let linear_safe = multiply_ramp(&GammaRamp::default(), safe_mult);
+                // SAFETY: Valid DC and `GammaRamp` layout.
+                ok = unsafe {
+                    SetDeviceGammaRamp(dc.0, (&linear_safe as *const GammaRamp).cast::<c_void>())
+                };
+            }
+        }
+
+        if ok != 0 {
+            if let Ok(mut warned) = gamma_warned().lock() {
+                warned.remove(&d.gdi_device_name);
+            }
+        } else {
+            let should_warn = gamma_warned()
+                .lock()
+                .map(|mut w| w.insert(d.gdi_device_name.clone()))
+                .unwrap_or(false);
+            if should_warn {
+                log::warn!(
+                    "SetDeviceGammaRamp failed for {} at {}K (err {})",
+                    d.friendly_name,
+                    kelvin,
+                    last_os_error()
+                );
+            }
         }
     }
 }
@@ -335,5 +381,11 @@ mod tests {
         assert!(done2);
         assert_eq!(end, 3500);
         assert!(!ramp.active);
+    }
+
+    #[test]
+    fn gdi_safe_clamp_enforces_half_scale_floor() {
+        assert_eq!(clamp_gdi_safe_rgb((1.0, 0.72, 0.28)), (1.0, 0.72, 0.51));
+        assert_eq!(clamp_gdi_safe_rgb((1.0, 0.90, 0.80)), (1.0, 0.90, 0.80));
     }
 }

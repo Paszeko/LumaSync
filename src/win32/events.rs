@@ -313,19 +313,30 @@ pub fn is_game_path(exe_path: &str, fragments: &[String]) -> bool {
     })
 }
 
-/// Checks whether a window covers the entire monitor rect (`rcMonitor`, not `rcWork`)
-/// and lacks standard desktop window chrome (`WS_CAPTION` + `WS_THICKFRAME`).
+/// Checks whether a window covers the entire monitor rect (`rcMonitor`, within ±2 px),
+/// distinguishing true fullscreen (including games covering the taskbar) from normal maximized desktop windows.
 pub fn is_borderless_fullscreen_window(
     win_rect: (i32, i32, i32, i32),
     mon_rect: (i32, i32, i32, i32),
+    work_rect: (i32, i32, i32, i32),
     style: u32,
 ) -> bool {
-    let covers_monitor = win_rect.0 <= mon_rect.0
-        && win_rect.1 <= mon_rect.1
-        && win_rect.2 >= mon_rect.2
-        && win_rect.3 >= mon_rect.3;
-    let is_borderless = (style & WS_CAPTION) != WS_CAPTION || (style & WS_THICKFRAME) == 0;
-    covers_monitor && is_borderless
+    let covers_monitor = win_rect.0 <= mon_rect.0 + 2
+        && win_rect.1 <= mon_rect.1 + 2
+        && win_rect.2 >= mon_rect.2 - 2
+        && win_rect.3 >= mon_rect.3 - 2;
+    if !covers_monitor {
+        return false;
+    }
+
+    // If a taskbar reduces `rcWork`, covering the full `rcMonitor` (over the taskbar) is fullscreen.
+    if work_rect != mon_rect {
+        return true;
+    }
+
+    // When taskbar is auto-hidden (`work_rect == mon_rect`), require borderless window styles
+    // so regular maximized desktop apps do not trigger auto-pause.
+    (style & WS_CAPTION) != WS_CAPTION || (style & WS_THICKFRAME) == 0
 }
 
 fn is_shell_window_class(class_name: &str) -> bool {
@@ -382,9 +393,11 @@ fn is_foreground_borderless_fullscreen(fg: HWND) -> bool {
     // SAFETY: Reads window style bitmask for `fg`.
     let style = unsafe { GetWindowLongW(fg, GWL_STYLE) } as u32;
     let mon = mi.rcMonitor;
+    let work = mi.rcWork;
     is_borderless_fullscreen_window(
         (wr.left, wr.top, wr.right, wr.bottom),
         (mon.left, mon.top, mon.right, mon.bottom),
+        (work.left, work.top, work.right, work.bottom),
         style,
     )
 }
@@ -1359,10 +1372,26 @@ mod tests {
         assert!(is_borderless_fullscreen_window(
             (0, 0, 1920, 1080),
             (0, 0, 1920, 1080),
+            (0, 0, 1920, 1080),
             0x9000_0000 // WS_POPUP | WS_VISIBLE (no WS_CAPTION, no WS_THICKFRAME)
         ));
-        // Standard maximized desktop app with WS_CAPTION | WS_THICKFRAME -> false
+        // Game covering taskbar (`work_rect` shorter than `mon_rect`) even with caption/frame bits -> true
+        assert!(is_borderless_fullscreen_window(
+            (0, 0, 1920, 1080),
+            (0, 0, 1920, 1080),
+            (0, 0, 1920, 1032),
+            WS_CAPTION | WS_THICKFRAME
+        ));
+        // Normal maximized app stopping above taskbar (`0..1032`) -> false
         assert!(!is_borderless_fullscreen_window(
+            (0, 0, 1920, 1032),
+            (0, 0, 1920, 1080),
+            (0, 0, 1920, 1032),
+            WS_CAPTION | WS_THICKFRAME
+        ));
+        // Standard maximized desktop app with auto-hide taskbar (`work_rect == mon_rect`) -> false
+        assert!(!is_borderless_fullscreen_window(
+            (0, 0, 1920, 1080),
             (0, 0, 1920, 1080),
             (0, 0, 1920, 1080),
             WS_CAPTION | WS_THICKFRAME
@@ -1371,10 +1400,15 @@ mod tests {
         assert!(!is_borderless_fullscreen_window(
             (100, 100, 1380, 820),
             (0, 0, 1920, 1080),
+            (0, 0, 1920, 1032),
             0x9000_0000
         ));
 
         let frags = crate::config::PauseConfig::default().excluded_path_fragments;
+        assert!(is_game_path(
+            r"D:\Games\Age of Empires II - Definitive Edition\AoE2DE_s.exe",
+            &frags
+        ));
         assert!(is_game_path(
             r"D:\SteamLibrary\steamapps\common\Counter-Strike Global Offensive\game\bin\win64\cs2.exe",
             &frags

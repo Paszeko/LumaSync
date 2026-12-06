@@ -255,6 +255,7 @@ impl Default for PauseConfig {
                 "Resolve.exe".to_string(),
             ],
             excluded_path_fragments: vec![
+                "\\games\\".to_string(),
                 "\\steamapps\\common\\".to_string(),
                 "\\epic games\\".to_string(),
                 "\\riot games\\".to_string(),

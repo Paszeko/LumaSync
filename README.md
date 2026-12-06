@@ -1,5 +1,7 @@
 # LumaSync
 
+[![buycoffee.to](https://img.shields.io/badge/buycoffee.to-Postaw%20kaw%C4%99-00A862?style=flat-square&logo=buymeacoffee&logoColor=white)](https://buycoffee.to/paszeko)
+
 **LumaSync** is a native, ultra-lightweight Windows 10/11 (x64) background utility written in Rust that synchronizes **Windows Dark/Light Mode**, **circadian blue-light reduction**, and **DDC/CI hardware monitor brightness** with real outdoor lighting and your sleep schedule.
 
 ---
@@ -72,3 +74,13 @@ If your monitor is too bright at 85% (common on 250–400 nit IPS displays):
 ## Troubleshooting
 - **HDR Displays:** Active Windows HDR (`Advanced Color`) displays bypass `SetDeviceGammaRamp` and DDC brightness writes automatically (`HDR (DDC skipped)` in the tray menu).
 - **Monitor shows `No DDC/CI`:** Enable **DDC/CI** in the monitor's OSD settings. Laptop internal `eDP` panels and some monitors/adapters do not expose VCP `0x10` and are skipped without error spam.
+
+---
+
+## Support / Wesprzyj projekt
+
+If you find LumaSync useful, you can buy me a coffee:
+
+<a href="https://buycoffee.to/paszeko" target="_blank">
+  <img src="https://buycoffee.to/img/share-button-primary.png" alt="Postaw mi kawę na buycoffee.to" height="50">
+</a>

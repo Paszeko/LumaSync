@@ -48,7 +48,8 @@ ramp_duration_ms = 3000                # Smooth transition duration on startup/t
 min_kelvin_delta = 30                  # Throttle gamma LUT updates during tracking
 
 [pause]
-pause_on_fullscreen = true             # Pause filter on fullscreen/D3D apps
+pause_on_fullscreen = true             # Pause filter on fullscreen/D3D/borderless apps
+pause_on_game_paths = true             # Pause when active window runs from Steam/Epic/GOG/Riot/Xbox etc.
 freeze_ddc_on_pause = true             # Freeze DDC brightness updates while paused
 excluded_processes = ["Photoshop.exe", "Lightroom.exe", "Resolve.exe"]
 
@@ -146,8 +147,10 @@ pub struct CircadianConfig {
 #[serde(default)]
 pub struct PauseConfig {
     pub pause_on_fullscreen: bool,
+    pub pause_on_game_paths: bool,
     pub freeze_ddc_on_pause: bool,
     pub excluded_processes: Vec<String>,
+    pub excluded_path_fragments: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -241,11 +244,23 @@ impl Default for PauseConfig {
     fn default() -> Self {
         Self {
             pause_on_fullscreen: true,
+            pause_on_game_paths: true,
             freeze_ddc_on_pause: true,
             excluded_processes: vec![
                 "Photoshop.exe".to_string(),
                 "Lightroom.exe".to_string(),
                 "Resolve.exe".to_string(),
+            ],
+            excluded_path_fragments: vec![
+                "\\steamapps\\common\\".to_string(),
+                "\\epic games\\".to_string(),
+                "\\riot games\\".to_string(),
+                "\\gog galaxy\\games\\".to_string(),
+                "\\ubisoft game launcher\\games\\".to_string(),
+                "\\ea games\\".to_string(),
+                "\\origin games\\".to_string(),
+                "\\xboxgames\\".to_string(),
+                "\\battle.net\\".to_string(),
             ],
         }
     }

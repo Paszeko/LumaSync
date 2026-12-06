@@ -10,7 +10,10 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use chrono::{Duration as ChronoDuration, Local, Utc};
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Power::{
     HPOWERNOTIFY, POWERBROADCAST_SETTING, RegisterPowerSettingNotification,
@@ -29,15 +32,16 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DBT_DEVICEARRIVAL, DBT_DEVICEREMOVECOMPLETE, DBT_DEVTYP_DEVICEINTERFACE,
     DEV_BROADCAST_DEVICEINTERFACE_W, DEV_BROADCAST_HDR, DEVICE_NOTIFY_WINDOW_HANDLE,
-    DefWindowProcW, DestroyWindow, DispatchMessageW, EVENT_SYSTEM_FOREGROUND, GWLP_USERDATA,
-    GetForegroundWindow, GetMessageW, GetWindowLongPtrW, GetWindowThreadProcessId, HDEVNOTIFY,
-    KillTimer, MSG, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_POWERSETTINGCHANGE,
-    PostMessageW, PostQuitMessage, RegisterClassExW, RegisterDeviceNotificationW,
-    RegisterWindowMessageW, SetTimer, SetWindowLongPtrW, TranslateMessage,
-    UnregisterDeviceNotification, WINEVENT_OUTOFCONTEXT, WM_APP, WM_CLOSE, WM_CREATE, WM_DESTROY,
-    WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_ENDSESSION, WM_LBUTTONDBLCLK, WM_POWERBROADCAST,
-    WM_QUERYENDSESSION, WM_RBUTTONUP, WM_TIMER, WM_WTSSESSION_CHANGE, WNDCLASSEXW, WS_OVERLAPPED,
-    WTS_SESSION_UNLOCK,
+    DefWindowProcW, DestroyWindow, DispatchMessageW, EVENT_SYSTEM_FOREGROUND, GWL_STYLE,
+    GWLP_USERDATA, GetClassNameW, GetForegroundWindow, GetMessageW, GetWindowLongPtrW,
+    GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, HDEVNOTIFY, IsIconic, KillTimer, MSG,
+    PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_POWERSETTINGCHANGE, PostMessageW,
+    PostQuitMessage, RegisterClassExW, RegisterDeviceNotificationW, RegisterWindowMessageW,
+    SetTimer, SetWindowLongPtrW, TranslateMessage, UnregisterDeviceNotification,
+    WINEVENT_OUTOFCONTEXT, WM_APP, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_DEVICECHANGE,
+    WM_DISPLAYCHANGE, WM_ENDSESSION, WM_LBUTTONDBLCLK, WM_POWERBROADCAST, WM_QUERYENDSESSION,
+    WM_RBUTTONUP, WM_TIMER, WM_WTSSESSION_CHANGE, WNDCLASSEXW, WS_CAPTION, WS_OVERLAPPED,
+    WS_THICKFRAME, WTS_SESSION_UNLOCK,
 };
 use windows_sys::core::GUID;
 
@@ -248,25 +252,144 @@ impl Drop for ProcessHandleGuard {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AutoPauseReason {
+    None,
+    D3dFullscreen(Option<String>),
+    BorderlessFullscreen(String),
+    GamePath(String),
+    ExcludedProcess(String),
+}
+
+impl AutoPauseReason {
+    pub fn is_paused(&self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    pub fn label(&self) -> Option<String> {
+        match self {
+            Self::None => None,
+            Self::D3dFullscreen(Some(proc_name)) => Some(format!("Fullscreen ({proc_name})")),
+            Self::D3dFullscreen(None) => Some("Fullscreen / D3D".to_string()),
+            Self::BorderlessFullscreen(proc_name) => {
+                Some(format!("Borderless Fullscreen ({proc_name})"))
+            }
+            Self::GamePath(proc_name) => Some(format!("Game ({proc_name})")),
+            Self::ExcludedProcess(proc_name) => Some(format!("Excluded ({proc_name})")),
+        }
+    }
+}
+
+fn exe_basename(exe_path: &str) -> String {
+    let trimmed = exe_path.trim();
+    trimmed
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(trimmed)
+        .to_string()
+}
+
 /// Checks whether a full executable path matches any configured excluded process name.
 pub fn is_process_excluded(exe_path: &str, excluded: &[String]) -> bool {
     let trimmed = exe_path.trim();
     if trimmed.is_empty() {
         return false;
     }
-    let basename = trimmed
-        .rsplit(['\\', '/'])
-        .next()
-        .unwrap_or(trimmed)
-        .to_ascii_lowercase();
+    let basename = exe_basename(trimmed).to_ascii_lowercase();
     excluded
         .iter()
         .any(|pat| pat.trim().eq_ignore_ascii_case(&basename))
 }
 
-fn foreground_process_path() -> Option<String> {
-    // SAFETY: Queries current foreground HWND and owning PID.
-    let fg = unsafe { GetForegroundWindow() };
+/// Checks whether a full executable path sits inside a known game library folder.
+pub fn is_game_path(exe_path: &str, fragments: &[String]) -> bool {
+    let normalized = exe_path.trim().replace('/', "\\").to_ascii_lowercase();
+    if normalized.is_empty() {
+        return false;
+    }
+    fragments.iter().any(|frag| {
+        let f = frag.trim().replace('/', "\\").to_ascii_lowercase();
+        !f.is_empty() && normalized.contains(&f)
+    })
+}
+
+/// Checks whether a window covers the entire monitor rect (`rcMonitor`, not `rcWork`)
+/// and lacks standard desktop window chrome (`WS_CAPTION` + `WS_THICKFRAME`).
+pub fn is_borderless_fullscreen_window(
+    win_rect: (i32, i32, i32, i32),
+    mon_rect: (i32, i32, i32, i32),
+    style: u32,
+) -> bool {
+    let covers_monitor = win_rect.0 <= mon_rect.0
+        && win_rect.1 <= mon_rect.1
+        && win_rect.2 >= mon_rect.2
+        && win_rect.3 >= mon_rect.3;
+    let is_borderless = (style & WS_CAPTION) != WS_CAPTION || (style & WS_THICKFRAME) == 0;
+    covers_monitor && is_borderless
+}
+
+fn is_shell_window_class(class_name: &str) -> bool {
+    matches!(
+        class_name,
+        "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+    )
+}
+
+fn foreground_window_class(fg: HWND) -> String {
+    let mut buf = [0u16; 128];
+    // SAFETY: `fg` is valid HWND; `buf` holds up to 128 UTF-16 code units.
+    let len = unsafe { GetClassNameW(fg, buf.as_mut_ptr(), buf.len() as i32) };
+    if len > 0 {
+        String::from_utf16_lossy(&buf[..(len as usize).min(buf.len())])
+    } else {
+        String::new()
+    }
+}
+
+fn is_foreground_borderless_fullscreen(fg: HWND) -> bool {
+    if fg.is_null() {
+        return false;
+    }
+    // SAFETY: Queries minimized state for `fg`.
+    if unsafe { IsIconic(fg) } != 0 {
+        return false;
+    }
+    let class_name = foreground_window_class(fg);
+    if is_shell_window_class(&class_name) {
+        return false;
+    }
+
+    let mut wr = RECT::default();
+    // SAFETY: `wr` is a valid out pointer for `GetWindowRect`.
+    if unsafe { GetWindowRect(fg, &mut wr) } == 0 {
+        return false;
+    }
+
+    // SAFETY: Resolves the monitor hosting `fg`.
+    let hmon = unsafe { MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST) };
+    if hmon.is_null() {
+        return false;
+    }
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `mi.cbSize` is initialized properly.
+    if unsafe { GetMonitorInfoW(hmon, &mut mi) } == 0 {
+        return false;
+    }
+
+    // SAFETY: Reads window style bitmask for `fg`.
+    let style = unsafe { GetWindowLongW(fg, GWL_STYLE) } as u32;
+    let mon = mi.rcMonitor;
+    is_borderless_fullscreen_window(
+        (wr.left, wr.top, wr.right, wr.bottom),
+        (mon.left, mon.top, mon.right, mon.bottom),
+        style,
+    )
+}
+
+fn foreground_process_path_for(fg: HWND) -> Option<String> {
     if fg.is_null() {
         return None;
     }
@@ -299,24 +422,38 @@ fn foreground_process_path() -> Option<String> {
     }
 }
 
-fn check_auto_pause(cfg: &Config) -> bool {
+fn check_auto_pause(cfg: &Config) -> AutoPauseReason {
+    // SAFETY: Queries current foreground window once.
+    let fg = unsafe { GetForegroundWindow() };
+    let path = foreground_process_path_for(fg);
+    let basename = path.as_deref().map(exe_basename);
+
     if cfg.pause.pause_on_fullscreen {
         let mut state: i32 = 0;
         // SAFETY: `state` is a valid QUERY_USER_NOTIFICATION_STATE out pointer.
         let hr = unsafe { SHQueryUserNotificationState(&mut state) };
         if hr >= 0 && (state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_BUSY) {
-            return true;
+            return AutoPauseReason::D3dFullscreen(basename);
+        }
+        if is_foreground_borderless_fullscreen(fg) {
+            return AutoPauseReason::BorderlessFullscreen(
+                basename.unwrap_or_else(|| "Fullscreen App".to_string()),
+            );
         }
     }
 
-    if !cfg.pause.excluded_processes.is_empty()
-        && let Some(path) = foreground_process_path()
-        && is_process_excluded(&path, &cfg.pause.excluded_processes)
-    {
-        return true;
+    if let Some(ref p) = path {
+        if !cfg.pause.excluded_processes.is_empty()
+            && is_process_excluded(p, &cfg.pause.excluded_processes)
+        {
+            return AutoPauseReason::ExcludedProcess(exe_basename(p));
+        }
+        if cfg.pause.pause_on_game_paths && is_game_path(p, &cfg.pause.excluded_path_fragments) {
+            return AutoPauseReason::GamePath(exe_basename(p));
+        }
     }
 
-    false
+    AutoPauseReason::None
 }
 
 struct AppController {
@@ -331,6 +468,7 @@ struct AppController {
     weather_worker: WeatherWorkerHandle,
     last_eval_wall: Instant,
     last_weather_wall: Instant,
+    last_pause_reason: AutoPauseReason,
     dev_notify: HDEVNOTIFY,
     power_notify: HPOWERNOTIFY,
     win_event_hook: HWINEVENTHOOK,
@@ -386,6 +524,7 @@ impl AppController {
             weather_worker,
             last_eval_wall: Instant::now(),
             last_weather_wall: Instant::now(),
+            last_pause_reason: AutoPauseReason::None,
             dev_notify: std::ptr::null_mut(),
             power_notify: 0,
             win_event_hook: std::ptr::null_mut(),
@@ -496,7 +635,15 @@ impl AppController {
         );
         let weather_sample = self.weather_worker.snapshot_sample();
         let lux_est = estimate_lux(weather_sample.as_ref(), solar.elevation_deg);
-        let auto_paused = check_auto_pause(&self.cfg);
+        let pause_reason = check_auto_pause(&self.cfg);
+        if pause_reason != self.last_pause_reason {
+            match pause_reason.label() {
+                Some(ref label) => log::info!("Auto-pause engaged: {label}"),
+                None => log::info!("Auto-pause disengaged; resuming schedule"),
+            }
+            self.last_pause_reason = pause_reason.clone();
+        }
+        let auto_paused = pause_reason.is_paused();
 
         let decision = self.engine.evaluate(
             &EvalInput {
@@ -1003,7 +1150,20 @@ unsafe extern "system" fn wnd_proc(
             0
         }
         WM_APP_FOREGROUND => {
-            let _ = app.evaluate_now(true);
+            let was_paused = app.last_pause_reason.is_paused();
+            let decision = app.evaluate_now(true);
+            let now_paused = app.last_pause_reason.is_paused();
+            if was_paused && !now_paused && decision.ddc_active {
+                let targets = app.collect_ddc_targets(
+                    decision.global_brightness_pct,
+                    decision.brightness_factor,
+                    true,
+                    true,
+                );
+                if !targets.is_empty() {
+                    app.ddc_worker.send(DdcCommand::SetTargets(targets));
+                }
+            }
             0
         }
         WM_APP_TRAY => {
@@ -1013,10 +1173,12 @@ unsafe extern "system" fn wnd_proc(
                 let statuses = app.ddc_worker.snapshot_statuses();
                 let theme_mode = app.engine.theme_override.unwrap_or(app.cfg.theme.mode);
                 let loc_label = app.location_label();
+                let pause_label = app.last_pause_reason.label();
                 if let Some(cmd) = show_context_menu(
                     hwnd,
                     &decision,
                     &loc_label,
+                    pause_label.as_deref(),
                     theme_mode,
                     app.engine.blue_light_mode,
                     app.engine.ddc_mode,
@@ -1189,5 +1351,41 @@ mod tests {
             &excluded
         ));
         assert!(!is_process_excluded("", &excluded));
+    }
+
+    #[test]
+    fn borderless_fullscreen_and_game_path_detection_work() {
+        // 1920x1080 borderless popup covering full monitor -> true
+        assert!(is_borderless_fullscreen_window(
+            (0, 0, 1920, 1080),
+            (0, 0, 1920, 1080),
+            0x9000_0000 // WS_POPUP | WS_VISIBLE (no WS_CAPTION, no WS_THICKFRAME)
+        ));
+        // Standard maximized desktop app with WS_CAPTION | WS_THICKFRAME -> false
+        assert!(!is_borderless_fullscreen_window(
+            (0, 0, 1920, 1080),
+            (0, 0, 1920, 1080),
+            WS_CAPTION | WS_THICKFRAME
+        ));
+        // Windowed borderless app smaller than monitor -> false
+        assert!(!is_borderless_fullscreen_window(
+            (100, 100, 1380, 820),
+            (0, 0, 1920, 1080),
+            0x9000_0000
+        ));
+
+        let frags = crate::config::PauseConfig::default().excluded_path_fragments;
+        assert!(is_game_path(
+            r"D:\SteamLibrary\steamapps\common\Counter-Strike Global Offensive\game\bin\win64\cs2.exe",
+            &frags
+        ));
+        assert!(is_game_path(
+            r"C:\Program Files\Epic Games\Fortnite\FortniteGame\Binaries\Win64\FortniteClient.exe",
+            &frags
+        ));
+        assert!(!is_game_path(
+            r"C:\Program Files\Mozilla Firefox\firefox.exe",
+            &frags
+        ));
     }
 }

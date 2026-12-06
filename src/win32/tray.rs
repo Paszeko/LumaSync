@@ -191,6 +191,7 @@ pub fn show_context_menu(
     hwnd: HWND,
     decision: &EngineDecision,
     location_label: &str,
+    pause_reason: Option<&str>,
     theme_mode: ThemeMode,
     blue_mode: BlueLightMode,
     ddc_mode: DdcMode,
@@ -218,6 +219,9 @@ pub fn show_context_menu(
     );
     append_grayed(root.0, &header);
     append_grayed(root.0, &format!("Location: {location_label}"));
+    if let Some(reason) = pause_reason {
+        append_grayed(root.0, &format!("Auto-Paused: {reason}"));
+    }
 
     for (idx, (_, snap)) in ddc_statuses.iter().enumerate() {
         let line = format!(

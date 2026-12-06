@@ -1,0 +1,94 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod config;
+mod engine;
+mod logging;
+mod solar;
+mod weather;
+mod win32;
+
+use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE};
+use windows_sys::Win32::System::Threading::CreateMutexW;
+
+struct MutexGuardHandle(HANDLE);
+
+impl Drop for MutexGuardHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` is a valid mutex handle from `CreateMutexW`.
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+fn acquire_single_instance_mutex() -> Option<MutexGuardHandle> {
+    let name = win32::to_wide_null("Local\\LumaSync_SingleInstance_Mutex");
+    // SAFETY: Null-terminated mutex name.
+    let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+    if handle.is_null() {
+        return None;
+    }
+    // SAFETY: Thread-local getter immediately after `CreateMutexW`.
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        // SAFETY: Close duplicate handle before exiting.
+        unsafe {
+            CloseHandle(handle);
+        }
+        return None;
+    }
+    Some(MutexGuardHandle(handle))
+}
+
+fn main() {
+    // 1. Single-instance guard.
+    let Some(_instance_mutex) = acquire_single_instance_mutex() else {
+        return;
+    };
+
+    // 2. Guaranteed LUT restoration on panic (requires `panic = "unwind"` in Cargo.toml).
+    std::panic::set_hook(Box::new(|info| {
+        log::error!("LumaSync panic detected ({info}); restoring monitor gamma LUTs");
+        win32::gamma::restore_all_original_ramps();
+    }));
+
+    // 3. Load configuration and initialize rotating file logger.
+    let (mut cfg, cfg_err) = config::load_or_create_at(&config::default_config_path());
+    logging::init_logger(logging::parse_log_level(&cfg.general.log_level));
+
+    if let Some(err) = cfg_err {
+        log::warn!("{err}");
+    }
+
+    // 4. Optional one-shot IP geolocation if enabled.
+    if cfg.location.auto_detect {
+        let loc_cache = config::default_cache_dir().join("location_cache.json");
+        if let Some(coords) =
+            weather::open_meteo::detect_location_once(&weather::http::WinHttpClient, &loc_cache)
+        {
+            cfg.location.latitude = coords.latitude;
+            cfg.location.longitude = coords.longitude;
+            if let Some(city) = coords.city {
+                cfg.location.name = city;
+            }
+            cfg.sanitize();
+            log::info!(
+                "Using cached auto-detected location: {:.4}, {:.4}",
+                cfg.location.latitude,
+                cfg.location.longitude
+            );
+        }
+    }
+
+    log::info!(
+        "Starting LumaSync at {:.4}, {:.4}",
+        cfg.location.latitude,
+        cfg.location.longitude
+    );
+
+    if let Err(err) = win32::events::run_message_loop(cfg) {
+        log::error!("Fatal Win32 loop error: {err}");
+        win32::gamma::restore_all_original_ramps();
+    }
+}

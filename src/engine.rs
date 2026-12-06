@@ -52,13 +52,28 @@ pub enum DdcMode {
     Disabled,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AutoPauseKind {
+    None,
+    /// Fullscreen / borderless game: applies evidence-based `game_kelvin` & `game_brightness_factor`.
+    GameOrFullscreen,
+    /// Color-critical excluded app (e.g. Photoshop/Resolve): exact 6500K and frozen DDC.
+    ExcludedApp,
+}
+
+impl AutoPauseKind {
+    pub fn is_paused(self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct EvalInput {
     pub utc_now: DateTime<Utc>,
     pub local_time: NaiveTime,
     pub solar_elevation_deg: f64,
     pub estimated_lux: f64,
-    pub auto_paused: bool,
+    pub auto_pause: AutoPauseKind,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -166,41 +181,57 @@ impl DecisionEngine {
         // 2. Circadian Kelvin curve
         let user_blue_paused =
             !cfg.circadian.enabled || !matches!(self.blue_light_mode, BlueLightMode::Active);
-        let blue_light_paused = user_blue_paused || input.auto_paused;
+        let auto_paused = input.auto_pause.is_paused();
+        let blue_light_paused = user_blue_paused || auto_paused;
 
-        let target_kelvin = if blue_light_paused {
+        let scheduled_kelvin = compute_circadian_kelvin(
+            input.solar_elevation_deg,
+            input.local_time,
+            self.theme_reason == ThemeReason::OvercastDark,
+            cfg,
+        );
+
+        let target_kelvin = if user_blue_paused || input.auto_pause == AutoPauseKind::ExcludedApp {
             6500
+        } else if input.auto_pause == AutoPauseKind::GameOrFullscreen {
+            scheduled_kelvin.max(cfg.pause.game_kelvin)
         } else {
-            compute_circadian_kelvin(
-                input.solar_elevation_deg,
-                input.local_time,
-                self.theme_reason == ThemeReason::OvercastDark,
-                cfg,
-            )
+            scheduled_kelvin
         };
 
         let should_apply_kelvin = match self.last_applied_kelvin {
             None => true,
             Some(prev) => {
                 prev.abs_diff(target_kelvin) >= cfg.circadian.min_kelvin_delta
-                    || (blue_light_paused && prev != 6500)
+                    || (blue_light_paused && prev != target_kelvin)
             }
         };
 
         // 3. Hardware DDC brightness curve
         let ddc_user_active = cfg.ddc.enabled && matches!(self.ddc_mode, DdcMode::Auto);
-        let (ddc_active, brightness_factor, global_brightness_pct) =
-            if input.auto_paused && cfg.pause.boost_ddc_on_pause && ddc_user_active {
-                (true, 1.0, cfg.ddc.sunny_brightness)
-            } else {
-                let active =
-                    ddc_user_active && !(input.auto_paused && cfg.pause.freeze_ddc_on_pause);
-                let factor =
-                    compute_brightness_factor(input.solar_elevation_deg, input.estimated_lux, cfg);
-                let pct =
-                    compute_global_brightness(input.solar_elevation_deg, input.estimated_lux, cfg);
-                (active, factor, pct)
-            };
+        let scheduled_factor =
+            compute_brightness_factor(input.solar_elevation_deg, input.estimated_lux, cfg);
+        let (ddc_active, brightness_factor, global_brightness_pct) = if input.auto_pause
+            == AutoPauseKind::GameOrFullscreen
+            && cfg.pause.boost_ddc_on_pause
+            && ddc_user_active
+        {
+            let factor = scheduled_factor.max(cfg.pause.game_brightness_factor);
+            let span = f64::from(
+                cfg.ddc
+                    .sunny_brightness
+                    .saturating_sub(cfg.ddc.night_brightness),
+            );
+            let pct = (f64::from(cfg.ddc.night_brightness) + factor * span)
+                .round()
+                .clamp(0.0, 100.0) as u8;
+            (true, factor, pct)
+        } else {
+            let active = ddc_user_active && !(auto_paused && cfg.pause.freeze_ddc_on_pause);
+            let pct =
+                compute_global_brightness(input.solar_elevation_deg, input.estimated_lux, cfg);
+            (active, scheduled_factor, pct)
+        };
 
         EngineDecision {
             theme: self.theme,
@@ -477,7 +508,7 @@ mod tests {
                 local_time: local(14, 0),
                 solar_elevation_deg: 40.0,
                 estimated_lux: 25_000.0,
-                auto_paused: false,
+                auto_pause: AutoPauseKind::None,
             },
             &cfg,
         );
@@ -490,7 +521,7 @@ mod tests {
                 local_time: local(14, 5),
                 solar_elevation_deg: 40.0,
                 estimated_lux: 3_000.0,
-                auto_paused: false,
+                auto_pause: AutoPauseKind::None,
             },
             &cfg,
         );
@@ -503,7 +534,7 @@ mod tests {
                 local_time: local(14, 9),
                 solar_elevation_deg: 40.0,
                 estimated_lux: 5_000.0,
-                auto_paused: false,
+                auto_pause: AutoPauseKind::None,
             },
             &cfg,
         );
@@ -516,7 +547,7 @@ mod tests {
                 local_time: local(14, 10),
                 solar_elevation_deg: 40.0,
                 estimated_lux: 2_800.0,
-                auto_paused: false,
+                auto_pause: AutoPauseKind::None,
             },
             &cfg,
         );
@@ -526,7 +557,7 @@ mod tests {
                 local_time: local(14, 20),
                 solar_elevation_deg: 40.0,
                 estimated_lux: 2_800.0,
-                auto_paused: false,
+                auto_pause: AutoPauseKind::None,
             },
             &cfg,
         );
@@ -541,7 +572,7 @@ mod tests {
                     local_time: local(14, mm),
                     solar_elevation_deg: 40.0,
                     estimated_lux: lux,
-                    auto_paused: false,
+                    auto_pause: AutoPauseKind::None,
                 },
                 &cfg,
             );
@@ -555,7 +586,7 @@ mod tests {
                 local_time: local(14, 28),
                 solar_elevation_deg: 1.5,
                 estimated_lux: 9_000.0,
-                auto_paused: false,
+                auto_pause: AutoPauseKind::None,
             },
             &cfg,
         );
@@ -568,7 +599,7 @@ mod tests {
                 local_time: local(14, 30),
                 solar_elevation_deg: 5.0,
                 estimated_lux: 9_000.0,
-                auto_paused: false,
+                auto_pause: AutoPauseKind::None,
             },
             &cfg,
         );
@@ -631,7 +662,7 @@ mod tests {
                 local_time: local(2, 0),
                 solar_elevation_deg: -15.0,
                 estimated_lux: 0.0,
-                auto_paused: false,
+                auto_pause: AutoPauseKind::None,
             },
             &cfg,
         );
@@ -639,24 +670,38 @@ mod tests {
         assert!(night.ddc_active);
         assert_eq!(night.brightness_factor, 0.0);
 
-        // Default (boost_ddc_on_pause = true): restores 6500K and boosts brightness to 1.0 (Day Max)
-        let boosted = engine.evaluate(
+        // Default (game_kelvin = 5600, game_brightness_factor = 0.65):
+        // evening gaming lifts Kelvin to 5600K and brightness factor to 0.65 (dark-room comfort)
+        let game = engine.evaluate(
             &EvalInput {
                 utc_now: utc(1, 5),
                 local_time: local(2, 5),
                 solar_elevation_deg: -15.0,
                 estimated_lux: 0.0,
-                auto_paused: true,
+                auto_pause: AutoPauseKind::GameOrFullscreen,
             },
             &cfg,
         );
-        assert_eq!(boosted.target_kelvin, 6500);
-        assert!(boosted.ddc_active);
-        assert_eq!(boosted.brightness_factor, 1.0);
-        assert_eq!(boosted.global_brightness_pct, cfg.ddc.sunny_brightness);
-        assert!(boosted.blue_light_paused);
+        assert_eq!(game.target_kelvin, 5600);
+        assert!(game.ddc_active);
+        assert!((game.brightness_factor - 0.65).abs() < 1e-6);
+        assert!(game.blue_light_paused);
 
-        // With boost disabled and freeze enabled: freezes DDC updates
+        // Color-critical app (e.g. Photoshop) always gets exact 6500K and frozen DDC
+        let color_app = engine.evaluate(
+            &EvalInput {
+                utc_now: utc(1, 7),
+                local_time: local(2, 7),
+                solar_elevation_deg: -15.0,
+                estimated_lux: 0.0,
+                auto_pause: AutoPauseKind::ExcludedApp,
+            },
+            &cfg,
+        );
+        assert_eq!(color_app.target_kelvin, 6500);
+        assert!(!color_app.ddc_active);
+
+        // With boost disabled and freeze enabled: freezes DDC updates during games too
         cfg.pause.boost_ddc_on_pause = false;
         let frozen = engine.evaluate(
             &EvalInput {
@@ -664,11 +709,11 @@ mod tests {
                 local_time: local(2, 10),
                 solar_elevation_deg: -15.0,
                 estimated_lux: 0.0,
-                auto_paused: true,
+                auto_pause: AutoPauseKind::GameOrFullscreen,
             },
             &cfg,
         );
-        assert_eq!(frozen.target_kelvin, 6500);
+        assert_eq!(frozen.target_kelvin, 5600);
         assert!(!frozen.ddc_active);
         assert!(frozen.blue_light_paused);
     }
@@ -757,7 +802,7 @@ mod tests {
                 local_time: local(14, 0),
                 solar_elevation_deg: 30.0,
                 estimated_lux: 6_000.0,
-                auto_paused: false,
+                auto_pause: AutoPauseKind::None,
             },
             &cfg,
         );
@@ -771,7 +816,7 @@ mod tests {
                 local_time: local(14, 1),
                 solar_elevation_deg: 30.0,
                 estimated_lux: 6_000.0,
-                auto_paused: false,
+                auto_pause: AutoPauseKind::None,
             },
             &cfg,
         );
@@ -786,7 +831,7 @@ mod tests {
                 local_time: local(14, 2),
                 solar_elevation_deg: 30.0,
                 estimated_lux: 15_000.0,
-                auto_paused: false,
+                auto_pause: AutoPauseKind::None,
             },
             &cfg,
         );
@@ -799,7 +844,7 @@ mod tests {
                 local_time: local(14, 3),
                 solar_elevation_deg: 30.0,
                 estimated_lux: 15_000.0,
-                auto_paused: false,
+                auto_pause: AutoPauseKind::None,
             },
             &cfg,
         );

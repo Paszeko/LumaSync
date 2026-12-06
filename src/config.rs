@@ -50,8 +50,10 @@ min_kelvin_delta = 30                  # Throttle gamma LUT updates during track
 [pause]
 pause_on_fullscreen = true             # Pause filter on fullscreen/D3D/borderless apps
 pause_on_game_paths = true             # Pause when active window runs from Steam/Epic/GOG/Riot/Xbox etc.
-boost_ddc_on_pause = true              # Boost DDC brightness to Day Max (100%) during games/fullscreen
-freeze_ddc_on_pause = true             # Freeze DDC updates when boost_ddc_on_pause = false
+boost_ddc_on_pause = true              # Lift DDC brightness to game_brightness_factor during games/fullscreen
+game_kelvin = 5600                     # Evening game color temp (5500-5800K: natural colors, lower melanopic blue)
+game_brightness_factor = 0.65          # Dark-room game brightness (~65% of monitor min..max range, ~70-85 nits)
+freeze_ddc_on_pause = true             # Freeze DDC updates when boost_ddc_on_pause = false (or in excluded apps)
 excluded_processes = ["Photoshop.exe", "Lightroom.exe", "Resolve.exe"]
 
 [ddc]
@@ -150,6 +152,8 @@ pub struct PauseConfig {
     pub pause_on_fullscreen: bool,
     pub pause_on_game_paths: bool,
     pub boost_ddc_on_pause: bool,
+    pub game_kelvin: u32,
+    pub game_brightness_factor: f64,
     pub freeze_ddc_on_pause: bool,
     pub excluded_processes: Vec<String>,
     pub excluded_path_fragments: Vec<String>,
@@ -248,6 +252,8 @@ impl Default for PauseConfig {
             pause_on_fullscreen: true,
             pause_on_game_paths: true,
             boost_ddc_on_pause: true,
+            game_kelvin: 5600,
+            game_brightness_factor: 0.65,
             freeze_ddc_on_pause: true,
             excluded_processes: vec![
                 "Photoshop.exe".to_string(),
@@ -345,6 +351,13 @@ impl Config {
             .clamp(1800, self.circadian.presleep_kelvin);
         self.circadian.ramp_duration_ms = self.circadian.ramp_duration_ms.clamp(200, 15_000);
         self.circadian.min_kelvin_delta = self.circadian.min_kelvin_delta.clamp(5, 500);
+
+        self.pause.game_kelvin = self.pause.game_kelvin.clamp(3500, 6500);
+        if !self.pause.game_brightness_factor.is_finite() {
+            self.pause.game_brightness_factor = 0.65;
+        } else {
+            self.pause.game_brightness_factor = self.pause.game_brightness_factor.clamp(0.0, 1.0);
+        }
 
         self.ddc.sunny_brightness = self.ddc.sunny_brightness.min(100);
         self.ddc.overcast_brightness = self

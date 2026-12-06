@@ -41,6 +41,67 @@ impl Default for GammaRamp {
 /// used for guaranteed restoration on normal exit, `WM_ENDSESSION`, and `std::panic::set_hook`.
 static ORIGINAL_RAMPS: OnceLock<Mutex<HashMap<String, GammaRamp>>> = OnceLock::new();
 static GAMMA_WARNED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+static EXPECTED_RAMPS: OnceLock<Mutex<HashMap<String, GammaRamp>>> = OnceLock::new();
+
+fn expected_ramps() -> &'static Mutex<HashMap<String, GammaRamp>> {
+    EXPECTED_RAMPS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Returns true if a captured "original" ramp is visibly tinted (e.g. captured while a
+/// previous filter was still active after a crash/kill) and must not be used as baseline.
+pub fn looks_tinted(ramp: &GammaRamp) -> bool {
+    let r = f64::from(ramp.red[255]);
+    let g = f64::from(ramp.green[255]);
+    let b = f64::from(ramp.blue[255]);
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    max <= 0.0 || min / max < 0.93
+}
+
+fn ramps_close(a: &GammaRamp, b: &GammaRamp) -> bool {
+    (0..256).step_by(15).chain(std::iter::once(255)).all(|i| {
+        a.red[i].abs_diff(b.red[i]) <= 768
+            && a.green[i].abs_diff(b.green[i]) <= 768
+            && a.blue[i].abs_diff(b.blue[i]) <= 768
+    })
+}
+
+/// Cheap drift check: games and the lock screen often overwrite the gamma ramp after we set it.
+/// Compares the live ramp against the last ramp we applied and re-applies it if it differs.
+/// Returns the number of displays that had to be re-applied.
+pub fn reapply_if_drifted(displays: &[DisplayInfo]) -> usize {
+    let mut fixed = 0;
+    for d in displays {
+        if d.is_hdr {
+            continue;
+        }
+        let expected = expected_ramps()
+            .lock()
+            .ok()
+            .and_then(|g| g.get(&d.gdi_device_name).cloned());
+        let Some(expected) = expected else {
+            continue;
+        };
+        let Some(dc) = create_display_dc(&d.gdi_device_name) else {
+            continue;
+        };
+        let mut live = GammaRamp::default();
+        // SAFETY: valid DC and `GammaRamp` layout.
+        let got =
+            unsafe { GetDeviceGammaRamp(dc.0, (&mut live as *mut GammaRamp).cast::<c_void>()) };
+        if got != 0 && ramps_close(&live, &expected) {
+            continue;
+        }
+        // SAFETY: valid DC and `GammaRamp` layout.
+        let ok =
+            unsafe { SetDeviceGammaRamp(dc.0, (&expected as *const GammaRamp).cast::<c_void>()) };
+        if ok != 0 {
+            log::info!("Gamma drift detected on {}; re-applied", d.friendly_name);
+            fixed += 1;
+        }
+    }
+    fixed
+}
 
 fn original_ramps() -> &'static Mutex<HashMap<String, GammaRamp>> {
     ORIGINAL_RAMPS.get_or_init(|| Mutex::new(HashMap::new()))
@@ -122,6 +183,11 @@ pub fn capture_original_if_new(gdi_device_name: &str) {
             last_os_error()
         );
         ramp = GammaRamp::default();
+    } else if looks_tinted(&ramp) {
+        log::warn!(
+            "Captured LUT for {gdi_device_name} looks tinted (leftover filter?); using linear baseline"
+        );
+        ramp = GammaRamp::default();
     }
 
     if let Ok(mut guard) = original_ramps().lock() {
@@ -161,6 +227,7 @@ pub fn apply_kelvin_to_displays(displays: &[DisplayInfo], kelvin: u32) {
         // SAFETY: `dc.0` is a valid display DC and `target` is `#[repr(C)]` `WORD[3][256]`.
         let mut ok =
             unsafe { SetDeviceGammaRamp(dc.0, (&target as *const GammaRamp).cast::<c_void>()) };
+        let mut applied = target;
 
         if ok == 0 {
             // Stock Windows GDI rejects ramps with channel multipliers < 0.50 unless
@@ -172,6 +239,7 @@ pub fn apply_kelvin_to_displays(displays: &[DisplayInfo], kelvin: u32) {
                 ok = unsafe {
                     SetDeviceGammaRamp(dc.0, (&safe_target as *const GammaRamp).cast::<c_void>())
                 };
+                applied = safe_target;
             }
             if ok == 0 {
                 let linear_safe = multiply_ramp(&GammaRamp::default(), safe_mult);
@@ -179,10 +247,14 @@ pub fn apply_kelvin_to_displays(displays: &[DisplayInfo], kelvin: u32) {
                 ok = unsafe {
                     SetDeviceGammaRamp(dc.0, (&linear_safe as *const GammaRamp).cast::<c_void>())
                 };
+                applied = linear_safe;
             }
         }
 
         if ok != 0 {
+            if let Ok(mut exp) = expected_ramps().lock() {
+                exp.insert(d.gdi_device_name.clone(), applied);
+            }
             if let Ok(mut warned) = gamma_warned().lock() {
                 warned.remove(&d.gdi_device_name);
             }
@@ -381,6 +453,21 @@ mod tests {
         assert!(done2);
         assert_eq!(end, 3500);
         assert!(!ramp.active);
+    }
+
+    #[test]
+    fn tinted_original_ramp_is_detected_and_drift_compare_tolerates_quantization() {
+        let clean = GammaRamp::default();
+        assert!(!looks_tinted(&clean));
+        let tinted = multiply_ramp(&clean, (1.0, 0.70, 0.50));
+        assert!(looks_tinted(&tinted));
+
+        let mut quantized = clean.clone();
+        for v in quantized.red.iter_mut() {
+            *v &= 0xFF00;
+        }
+        assert!(ramps_close(&clean, &quantized));
+        assert!(!ramps_close(&clean, &tinted));
     }
 
     #[test]

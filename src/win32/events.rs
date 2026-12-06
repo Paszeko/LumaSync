@@ -49,7 +49,7 @@ use crate::config::{
     Config, MonitorDdcOverride, ThemeMode, default_cache_dir, default_config_path,
     load_or_create_at, save_config_at,
 };
-use crate::engine::{BlueLightMode, DdcMode, DecisionEngine, EvalInput};
+use crate::engine::{AutoPauseKind, BlueLightMode, DdcMode, DecisionEngine, EvalInput};
 use crate::logging::{parse_log_level, set_log_level};
 use crate::solar::calculate_solar_position;
 use crate::weather::http::WinHttpClient;
@@ -80,9 +80,15 @@ const TIMER_EVAL_ID: usize = 1;
 const TIMER_WEATHER_ID: usize = 2;
 const TIMER_TOPOLOGY_DEBOUNCE_ID: usize = 3;
 const TIMER_GAMMA_RAMP_ID: usize = 4;
+const TIMER_FG_DEBOUNCE_ID: usize = 5;
+const TIMER_GAMMA_VERIFY_ID: usize = 6;
+
+const FG_DEBOUNCE_MS: u32 = 200;
+const GAMMA_VERIFY_INTERVAL_MS: u32 = 700;
+const GAMMA_VERIFY_ROUNDS: u8 = 4;
 
 const TOPOLOGY_DEBOUNCE_MS: u32 = 1800;
-const GAMMA_RAMP_STEP_MS: u32 = 33;
+const GAMMA_RAMP_STEP_MS: u32 = 100;
 
 /// `{E6F07B5F-EE97-4A90-B076-33F57BF4EAA7}` (`GUID_DEVINTERFACE_MONITOR`)
 const GUID_DEVINTERFACE_MONITOR: GUID = GUID {
@@ -264,6 +270,16 @@ pub enum AutoPauseReason {
 impl AutoPauseReason {
     pub fn is_paused(&self) -> bool {
         !matches!(self, Self::None)
+    }
+
+    pub fn kind(&self) -> AutoPauseKind {
+        match self {
+            Self::None => AutoPauseKind::None,
+            Self::ExcludedProcess(_) => AutoPauseKind::ExcludedApp,
+            Self::D3dFullscreen(_) | Self::BorderlessFullscreen(_) | Self::GamePath(_) => {
+                AutoPauseKind::GameOrFullscreen
+            }
+        }
     }
 
     pub fn label(&self) -> Option<String> {
@@ -482,6 +498,9 @@ struct AppController {
     last_eval_wall: Instant,
     last_weather_wall: Instant,
     last_pause_reason: AutoPauseReason,
+    last_theme: Option<crate::engine::Theme>,
+    last_tooltip: String,
+    verify_rounds_left: u8,
     dev_notify: HDEVNOTIFY,
     power_notify: HPOWERNOTIFY,
     win_event_hook: HWINEVENTHOOK,
@@ -538,6 +557,9 @@ impl AppController {
             last_eval_wall: Instant::now(),
             last_weather_wall: Instant::now(),
             last_pause_reason: AutoPauseReason::None,
+            last_theme: None,
+            last_tooltip: String::new(),
+            verify_rounds_left: 0,
             dev_notify: std::ptr::null_mut(),
             power_notify: 0,
             win_event_hook: std::ptr::null_mut(),
@@ -656,7 +678,7 @@ impl AppController {
             }
             self.last_pause_reason = pause_reason.clone();
         }
-        let auto_paused = pause_reason.is_paused();
+        let auto_pause = pause_reason.kind();
 
         let decision = self.engine.evaluate(
             &EvalInput {
@@ -664,13 +686,17 @@ impl AppController {
                 local_time,
                 solar_elevation_deg: solar.elevation_deg,
                 estimated_lux: lux_est.lux,
-                auto_paused,
+                auto_pause,
             },
             &self.cfg,
         );
 
-        if let Err(err) = apply_windows_theme(decision.theme, &self.cfg.theme) {
-            log::warn!("Theme apply error: {err}");
+        if self.last_theme != Some(decision.theme) {
+            if let Err(err) = apply_windows_theme(decision.theme, &self.cfg.theme) {
+                log::warn!("Theme apply error: {err}");
+            } else {
+                self.last_theme = Some(decision.theme);
+            }
         }
 
         if decision.should_apply_kelvin {
@@ -702,7 +728,10 @@ impl AppController {
 
         let statuses = self.ddc_worker.snapshot_statuses();
         let tooltip = format_tray_tooltip(&decision, &statuses);
-        self.tray.update_tooltip(&tooltip);
+        if tooltip != self.last_tooltip {
+            self.tray.update_tooltip(&tooltip);
+            self.last_tooltip = tooltip;
+        }
 
         decision
     }
@@ -835,6 +864,56 @@ impl AppController {
         }
     }
 
+    /// Runs once the foreground has been stable for `FG_DEBOUNCE_MS`: cheap no-op unless the
+    /// auto-pause state really changed, in which case Kelvin/DDC are switched instantly (no ramp,
+    /// no 30 fps gamma writes that would stutter a fullscreen game while alt-tabbing).
+    fn handle_foreground_settled(&mut self) {
+        // SAFETY: one-shot debounce timer cleanup.
+        unsafe {
+            KillTimer(self.hwnd, TIMER_FG_DEBOUNCE_ID);
+        }
+        let was_paused = self.last_pause_reason.is_paused();
+        let new_reason = check_auto_pause(&self.cfg);
+        let changed = new_reason != self.last_pause_reason;
+        if changed {
+            let decision = self.evaluate_now(false);
+            if was_paused != new_reason.is_paused() && decision.ddc_active {
+                let targets = self.collect_ddc_targets(
+                    decision.global_brightness_pct,
+                    decision.brightness_factor,
+                    true,
+                    true,
+                );
+                if !targets.is_empty() {
+                    self.ddc_worker.send(DdcCommand::SetTargets(targets));
+                }
+            }
+        }
+        // Games frequently re-apply their own saved gamma ramp right after (re)gaining focus;
+        // verify a few times shortly after and restore ours if it was overwritten.
+        self.verify_rounds_left = GAMMA_VERIFY_ROUNDS;
+        // SAFETY: valid HWND and positive interval.
+        unsafe {
+            SetTimer(
+                self.hwnd,
+                TIMER_GAMMA_VERIFY_ID,
+                GAMMA_VERIFY_INTERVAL_MS,
+                None,
+            );
+        }
+    }
+
+    fn handle_gamma_verify_tick(&mut self) {
+        super::gamma::reapply_if_drifted(&self.displays);
+        self.verify_rounds_left = self.verify_rounds_left.saturating_sub(1);
+        if self.verify_rounds_left == 0 {
+            // SAFETY: stop the short-lived verify timer; idle CPU stays at zero.
+            unsafe {
+                KillTimer(self.hwnd, TIMER_GAMMA_VERIFY_ID);
+            }
+        }
+    }
+
     fn handle_gamma_ramp_tick(&mut self) {
         let (kelvin, done) = self.ramp.step(GAMMA_RAMP_STEP_MS);
         apply_kelvin_to_displays(&self.displays, kelvin);
@@ -921,6 +1000,7 @@ impl AppController {
                 } else {
                     set_log_level(parse_log_level(&new_cfg.general.log_level));
                     self.cfg = new_cfg;
+                    self.last_theme = None;
                     self.weather_worker.update_config(&self.cfg);
                     self.start_timers();
                     self.engine.clear_ddc_deadband_cache();
@@ -968,6 +1048,8 @@ impl AppController {
             KillTimer(self.hwnd, TIMER_WEATHER_ID);
             KillTimer(self.hwnd, TIMER_TOPOLOGY_DEBOUNCE_ID);
             KillTimer(self.hwnd, TIMER_GAMMA_RAMP_ID);
+            KillTimer(self.hwnd, TIMER_FG_DEBOUNCE_ID);
+            KillTimer(self.hwnd, TIMER_GAMMA_VERIFY_ID);
             if !self.win_event_hook.is_null() {
                 UnhookWinEvent(self.win_event_hook);
                 self.win_event_hook = std::ptr::null_mut();
@@ -1033,7 +1115,12 @@ unsafe extern "system" fn wnd_proc(
     match msg {
         WM_TIMER => {
             match wparam {
-                TIMER_EVAL_ID => app.dispatch_ddc_updates(false),
+                TIMER_EVAL_ID => {
+                    app.dispatch_ddc_updates(false);
+                    super::gamma::reapply_if_drifted(&app.displays);
+                }
+                TIMER_FG_DEBOUNCE_ID => app.handle_foreground_settled(),
+                TIMER_GAMMA_VERIFY_ID => app.handle_gamma_verify_tick(),
                 TIMER_WEATHER_ID => {
                     if app.cfg.weather.enabled {
                         app.last_weather_wall = Instant::now();
@@ -1163,19 +1250,10 @@ unsafe extern "system" fn wnd_proc(
             0
         }
         WM_APP_FOREGROUND => {
-            let was_paused = app.last_pause_reason.is_paused();
-            let decision = app.evaluate_now(true);
-            let now_paused = app.last_pause_reason.is_paused();
-            if was_paused != now_paused && decision.ddc_active {
-                let targets = app.collect_ddc_targets(
-                    decision.global_brightness_pct,
-                    decision.brightness_factor,
-                    true,
-                    true,
-                );
-                if !targets.is_empty() {
-                    app.ddc_worker.send(DdcCommand::SetTargets(targets));
-                }
+            // Debounce rapid alt-tab bursts: restart a short one-shot timer; real work happens once.
+            // SAFETY: valid HWND and positive interval.
+            unsafe {
+                SetTimer(hwnd, TIMER_FG_DEBOUNCE_ID, FG_DEBOUNCE_MS, None);
             }
             0
         }

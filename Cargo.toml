@@ -1,8 +1,8 @@
 [package]
 name = "lumasync"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
-description = "Native Windows 10/11 solar/weather Dark-Light mode, circadian blue-light filter, and DDC/CI brightness controller"
+description = "Native, ultra-lightweight cross-platform solar/weather Dark-Light mode, circadian blue-light filter, and DDC/CI brightness controller"
 
 [dependencies]
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
@@ -10,6 +10,8 @@ log = "0.4"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 toml = "1.2"
+
+[target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.101", features = [
     "Win32_Devices_Display",
     "Win32_Foundation",

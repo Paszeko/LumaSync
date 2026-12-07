@@ -1,56 +1,71 @@
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod color;
 mod config;
 mod engine;
 mod logging;
 mod solar;
+#[cfg(unix)]
+mod unix;
 mod weather;
+#[cfg(windows)]
 mod win32;
 
-use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE};
-use windows_sys::Win32::System::Threading::CreateMutexW;
+#[cfg(windows)]
+mod instance {
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE};
+    use windows_sys::Win32::System::Threading::CreateMutexW;
 
-struct MutexGuardHandle(HANDLE);
+    pub struct MutexGuardHandle(HANDLE);
 
-impl Drop for MutexGuardHandle {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            // SAFETY: `self.0` is a valid mutex handle from `CreateMutexW`.
-            unsafe {
-                CloseHandle(self.0);
+    impl Drop for MutexGuardHandle {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` is a valid mutex handle from `CreateMutexW`.
+                unsafe {
+                    CloseHandle(self.0);
+                }
             }
         }
     }
-}
 
-fn acquire_single_instance_mutex() -> Option<MutexGuardHandle> {
-    let name = win32::to_wide_null("Local\\LumaSync_SingleInstance_Mutex");
-    // SAFETY: Null-terminated mutex name.
-    let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
-    if handle.is_null() {
-        return None;
-    }
-    // SAFETY: Thread-local getter immediately after `CreateMutexW`.
-    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
-        // SAFETY: Close duplicate handle before exiting.
-        unsafe {
-            CloseHandle(handle);
+    pub fn acquire_single_instance() -> Option<MutexGuardHandle> {
+        let name = crate::win32::to_wide_null("Local\\LumaSync_SingleInstance_Mutex");
+        // SAFETY: Null-terminated mutex name.
+        let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+        if handle.is_null() {
+            return None;
         }
-        return None;
+        // SAFETY: Thread-local getter immediately after `CreateMutexW`.
+        if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+            // SAFETY: Close duplicate handle before exiting.
+            unsafe {
+                CloseHandle(handle);
+            }
+            return None;
+        }
+        Some(MutexGuardHandle(handle))
     }
-    Some(MutexGuardHandle(handle))
 }
 
 fn main() {
     // 1. Single-instance guard.
-    let Some(_instance_mutex) = acquire_single_instance_mutex() else {
+    #[cfg(windows)]
+    let Some(_instance_guard) = instance::acquire_single_instance() else {
+        return;
+    };
+    #[cfg(unix)]
+    let Some(_instance_guard) = unix::acquire_single_instance_lock() else {
         return;
     };
 
-    // 2. Guaranteed LUT restoration on panic (requires `panic = "unwind"` in Cargo.toml).
+    // 2. Guaranteed LUT / gamma restoration on panic (requires `panic = "unwind"` in Cargo.toml).
     std::panic::set_hook(Box::new(|info| {
         log::error!("LumaSync panic detected ({info}); restoring monitor gamma LUTs");
+        #[cfg(windows)]
         win32::gamma::restore_all_original_ramps();
+        #[cfg(unix)]
+        unix::restore_display_gamma();
     }));
 
     // 3. Load configuration and initialize rotating file logger.
@@ -64,9 +79,10 @@ fn main() {
     // 4. Optional one-shot IP geolocation if enabled.
     if cfg.location.auto_detect {
         let loc_cache = config::default_cache_dir().join("location_cache.json");
-        if let Some(coords) =
-            weather::open_meteo::detect_location_once(&weather::http::WinHttpClient, &loc_cache)
-        {
+        if let Some(coords) = weather::open_meteo::detect_location_once(
+            &weather::http::PlatformHttpClient::default(),
+            &loc_cache,
+        ) {
             cfg.location.latitude = coords.latitude;
             cfg.location.longitude = coords.longitude;
             if let Some(city) = coords.city {
@@ -87,8 +103,12 @@ fn main() {
         cfg.location.longitude
     );
 
+    #[cfg(windows)]
     if let Err(err) = win32::events::run_message_loop(cfg) {
         log::error!("Fatal Win32 loop error: {err}");
         win32::gamma::restore_all_original_ramps();
     }
+
+    #[cfg(unix)]
+    unix::run_daemon(cfg);
 }

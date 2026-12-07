@@ -38,6 +38,7 @@ impl ThemeReason {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub enum BlueLightMode {
     Active,
     PausedUntil(DateTime<Utc>),
@@ -46,6 +47,7 @@ pub enum BlueLightMode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub enum DdcMode {
     Auto,
     PausedUntil(DateTime<Utc>),
@@ -124,6 +126,7 @@ impl DecisionEngine {
         }
     }
 
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn set_theme_override(&mut self, mode: ThemeMode) {
         self.theme_override = Some(mode);
         if mode == ThemeMode::Auto {
@@ -131,10 +134,12 @@ impl DecisionEngine {
         }
     }
 
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn set_blue_light_mode(&mut self, mode: BlueLightMode) {
         self.blue_light_mode = mode;
     }
 
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn set_ddc_mode(&mut self, mode: DdcMode) {
         self.ddc_mode = mode;
     }

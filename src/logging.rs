@@ -134,12 +134,42 @@ impl Log for RotatingLogger {
     }
 }
 
-/// Returns `%LOCALAPPDATA%\LumaSync\lumasync.log`.
+/// Returns the platform-appropriate rotating log path:
+/// - Windows: `%LOCALAPPDATA%\LumaSync\lumasync.log`
+/// - macOS: `~/Library/Logs/LumaSync/lumasync.log`
+/// - Linux: `$XDG_STATE_HOME/lumasync/lumasync.log` (or `~/.local/state/lumasync/lumasync.log`)
 pub fn default_log_path() -> PathBuf {
-    let base = std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    base.join("LumaSync").join("lumasync.log")
+    #[cfg(windows)]
+    {
+        let base = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        base.join("LumaSync").join("lumasync.log")
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        home.join("Library")
+            .join("Logs")
+            .join("LumaSync")
+            .join("lumasync.log")
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let base = std::env::var_os("XDG_STATE_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                std::env::var_os("HOME")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(std::env::temp_dir)
+                    .join(".local")
+                    .join("state")
+            });
+        base.join("lumasync").join("lumasync.log")
+    }
 }
 
 /// Initializes the global rotating file logger once. Safe to call multiple times.

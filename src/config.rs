@@ -407,6 +407,7 @@ impl Config {
     }
 
     /// Inserts or updates a per-monitor DDC override in-place.
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn upsert_monitor_override(&mut self, ov: MonitorDdcOverride) {
         let id_lower = ov.id.trim().to_ascii_lowercase();
         let name_lower = ov.friendly_name.trim().to_ascii_lowercase();
@@ -424,6 +425,7 @@ impl Config {
 }
 
 /// Persists `cfg` to disk as formatted TOML.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn save_config_at(path: &Path, cfg: &Config) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
@@ -441,20 +443,75 @@ pub fn parse_hhmm(raw: &str) -> Option<NaiveTime> {
         .ok()
 }
 
-/// Returns `%APPDATA%\LumaSync\config.toml`.
+/// Returns the platform-appropriate `config.toml` path:
+/// - Windows: `%APPDATA%\LumaSync\config.toml`
+/// - macOS: `~/Library/Application Support/LumaSync/config.toml`
+/// - Linux: `$XDG_CONFIG_HOME/lumasync/config.toml` (or `~/.config/lumasync/config.toml`)
 pub fn default_config_path() -> PathBuf {
-    let base = std::env::var_os("APPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    base.join("LumaSync").join("config.toml")
+    #[cfg(windows)]
+    {
+        let base = std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        base.join("LumaSync").join("config.toml")
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        home.join("Library")
+            .join("Application Support")
+            .join("LumaSync")
+            .join("config.toml")
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let base = std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                std::env::var_os("HOME")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(std::env::temp_dir)
+                    .join(".config")
+            });
+        base.join("lumasync").join("config.toml")
+    }
 }
 
-/// Returns `%LOCALAPPDATA%\LumaSync`.
+/// Returns the platform-appropriate cache directory:
+/// - Windows: `%LOCALAPPDATA%\LumaSync`
+/// - macOS: `~/Library/Caches/LumaSync`
+/// - Linux: `$XDG_CACHE_HOME/lumasync` (or `~/.cache/lumasync`)
 pub fn default_cache_dir() -> PathBuf {
-    let base = std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    base.join("LumaSync")
+    #[cfg(windows)]
+    {
+        let base = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        base.join("LumaSync")
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        home.join("Library").join("Caches").join("LumaSync")
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let base = std::env::var_os("XDG_CACHE_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                std::env::var_os("HOME")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(std::env::temp_dir)
+                    .join(".cache")
+            });
+        base.join("lumasync")
+    }
 }
 
 /// Loads `config.toml` from `path`, creating a commented default template if missing.

@@ -39,21 +39,35 @@
 
 ---
 
-## Installation (Windows 10/11 x64)
+## Installation (Windows, macOS & Linux)
 
-### One-Click PowerShell Installer (Recommended)
+### Windows 10/11 (x64) — PowerShell
 Installs `lumasync.exe` to `%LOCALAPPDATA%\LumaSync\`, adds a Start Menu shortcut, enables `Start with Windows`, and launches LumaSync:
-
 ```powershell
 irm https://raw.githubusercontent.com/Paszeko/LumaSync/main/install.ps1 | iex
 ```
-
-To uninstall:
+Uninstall:
 ```powershell
 irm https://raw.githubusercontent.com/Paszeko/LumaSync/main/uninstall.ps1 | iex
 ```
 
-> **Platform Support:** LumaSync is currently a native **Windows 10/11 (Win32)** utility (using `dxva2.dll`, GDI gamma LUTs, `WinHTTP`, and `HKCU` Personalize). macOS and Linux builds are not yet available.
+### macOS (Apple Silicon & Intel) & Linux (x64) — Terminal
+Installs `lumasync` to `~/.local/bin/lumasync`, configures autostart (`LaunchAgent` on macOS / `systemd --user` or XDG autostart on Linux), and starts LumaSync:
+```bash
+curl -fsSL https://raw.githubusercontent.com/Paszeko/LumaSync/main/install.sh | bash
+```
+Uninstall:
+```bash
+curl -fsSL https://raw.githubusercontent.com/Paszeko/LumaSync/main/uninstall.sh | bash
+```
+
+#### Platform Capabilities
+| Feature | Windows 10/11 | macOS (arm64 / x64) | Linux (X11 / Wayland) |
+|---|---|---|---|
+| Dark / Light Theme | Native `HKCU` + `WM_SETTINGCHANGE` | Native AppleScript (`appearance preferences`) | GNOME (`gsettings`) & KDE (`plasma-apply-colorscheme`) |
+| Circadian Blue Light | Native 16-bit GDI LUT + HDR bypass | Native `CoreGraphics` FFI (`CGSetDisplayTransferByFormula`) | Wayland (`hyprsunset` / `gammastep`) & X11 (`xrandr`) |
+| Hardware Brightness | Native `dxva2.dll` VCP `0x10` | `m1ddc` / `ddcctl` / `brightness` (if installed) | `ddcutil` + `brightnessctl` / `/sys/class/backlight` |
+| Autostart | `HKCU\...\Run` + System Tray UI | `LaunchAgent` (`com.paszeko.lumasync`) | `systemd --user` (`lumasync.service`) |
 
 ## Building from Source
 

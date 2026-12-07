@@ -120,9 +120,9 @@ pub fn run_daemon(mut cfg: Config) {
     let mut cached_sample = None;
 
     #[cfg(target_os = "linux")]
-    let mut platform = linux::LinuxPlatform::new();
+    let platform = linux::LinuxPlatform::new();
     #[cfg(target_os = "macos")]
-    let mut platform = macos::MacOsPlatform::new();
+    let platform = macos::MacOsPlatform::new();
 
     log::info!(
         "LumaSync daemon active ({:.4}, {:.4}); send SIGHUP to reload config",

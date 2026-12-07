@@ -39,7 +39,23 @@
 
 ---
 
-## Building
+## Installation (Windows 10/11 x64)
+
+### One-Click PowerShell Installer (Recommended)
+Installs `lumasync.exe` to `%LOCALAPPDATA%\LumaSync\`, adds a Start Menu shortcut, enables `Start with Windows`, and launches LumaSync:
+
+```powershell
+irm https://raw.githubusercontent.com/Paszeko/LumaSync/main/install.ps1 | iex
+```
+
+To uninstall:
+```powershell
+irm https://raw.githubusercontent.com/Paszeko/LumaSync/main/uninstall.ps1 | iex
+```
+
+> **Platform Support:** LumaSync is currently a native **Windows 10/11 (Win32)** utility (using `dxva2.dll`, GDI gamma LUTs, `WinHTTP`, and `HKCU` Personalize). macOS and Linux builds are not yet available.
+
+## Building from Source
 
 Requires the Rust MSVC toolchain (`x86_64-pc-windows-msvc`):
 

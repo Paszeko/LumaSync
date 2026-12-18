@@ -29,13 +29,20 @@
    - Optional Light/Dark desktop wallpaper switching via `SystemParametersInfoW`.
 
 4. **Circadian Blue-Light Filter (16-bit Gamma LUT)**
-   - Smooth cosine transitions across golden hour/twilight (`6500K -> 3600K`), pre-sleep DLMO (`3600K -> 2700K`), deep night (`2100K`), and dawn recovery (`6500K`), plus mild daytime warming (`5800K`) during weather-triggered Dark Mode.
-   - Multiplies against each display's captured original calibration LUT (never blind linear overwrite), skips HDR displays (`DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO`), auto-pauses on fullscreen/D3D or excluded apps (e.g. `Photoshop.exe`), and restores original LUTs on exit, `WM_ENDSESSION`, or panic.
+   - Smooth cosine transitions across golden hour/twilight (`6° -> -6°`, `6500K -> 3600K`), continuous **3-hour pre-sleep DLMO ramp** (Brown et al. 2022 / CIE TN 015:2023) to `2700K`, deep night (`2100K`), and dawn recovery (`6500K`), plus mild daytime warming (`5800K`) during weather-triggered Dark Mode.
+   - Multiplies against each display's captured original calibration LUT (never blind linear overwrite), skips HDR displays (`DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO` — restoring original LUTs on `SDR -> HDR` transitions), uses a Planckian-preserving `3300K` fallback on stock Windows GDI (preventing pink/magenta cast), auto-pauses on fullscreen/D3D or excluded apps (e.g. `Photoshop.exe`), and restores original LUTs on exit, `WM_ENDSESSION`, or panic.
 
 5. **Thread-Isolated Hardware Brightness (DDC/CI)**
    - Controls physical monitors via `dxva2.dll` VCP `0x10` on a dedicated coalescing `DdcWorker` thread with RAII `PHYSICAL_MONITOR` handle guards and `>= 50 ms` I2C spacing.
    - Supports **relative per-monitor brightness ranges** (`[min_brightness, max_brightness]` mapped as `0%–100%` of the daily curve) and one-click **`Use Current Brightness as Day Max (100%)`** calibration from the tray menu.
    - Handles `WM_DISPLAYCHANGE`, `WM_DEVICECHANGE` (`GUID_DEVINTERFACE_MONITOR`), `GUID_CONSOLE_DISPLAY_STATE` display wake, `WTS_SESSION_UNLOCK`, and `TaskbarCreated` (`explorer.exe` restart) via an 1800 ms debounced reconfiguration pipeline.
+
+6. **Light Room Mode (Evening/Night Ceiling Light Switch)**
+   - Right-click (or left-click) the tray icon to toggle **`Light Room Mode`** or pick your room chandelier color under **`Room Lighting`**:
+     - **`Dark Room (Off)`**: Default dark-room circadian schedule (`3600K -> 2700K -> 2100K`, low DDC).
+     - **`Warm Light (2700–3000K)`**: Harmonizes screen to **`3800K -> 3300K`** (100% stock GDI-safe, ~56–68% melanopic reduction) and lifts DDC brightness factor (`0.50 -> 0.42`) to compensate for LUT luminance loss and avoid dim-screen eye strain (~3:1 surround ratio, ISO 9241-303). Keeps Dark Mode by default (configurable via `warm_theme`).
+     - **`Neutral Light (3500–4500K)`**: Harmonizes screen to **`4800K -> 4200K`** (~35–48% melanopic reduction) with DDC factor `0.65 -> 0.55` and Light Mode (`neutral_theme = "force_light"`, Piepenbrock et al. 2014).
+   - Auto-resets back to `Dark Room` after sunrise (`auto_reset_at_dawn = true`), preserves sunny-day priority, and adjusts gaming/fullscreen boost under lit rooms.
 
 ---
 
@@ -65,8 +72,9 @@ curl -fsSL https://raw.githubusercontent.com/Paszeko/LumaSync/main/uninstall.sh 
 | Feature | Windows 10/11 | macOS (arm64 / x64) | Linux (X11 / Wayland) |
 |---|---|---|---|
 | Dark / Light Theme | Native `HKCU` + `WM_SETTINGCHANGE` | Native AppleScript (`appearance preferences`) | GNOME (`gsettings`) & KDE (`plasma-apply-colorscheme`) |
-| Circadian Blue Light | Native 16-bit GDI LUT + HDR bypass | Native `CoreGraphics` FFI (`CGSetDisplayTransferByFormula`) | Wayland (`hyprsunset` / `gammastep`) & X11 (`xrandr`) |
+| Circadian Blue Light | Native 16-bit GDI LUT + HDR bypass | Native `CoreGraphics` FFI (`CGSetDisplayTransferByFormula`) | Wayland (`hyprsunset` / `gammastep`) & X11 (`sct` / `redshift` / `xrandr`) |
 | Hardware Brightness | Native `dxva2.dll` VCP `0x10` | `m1ddc` / `ddcctl` / `brightness` (if installed) | `ddcutil` + `brightnessctl` / `/sys/class/backlight` |
+| Light Room Mode | Tray toggle + `config.toml` | `config.toml` (`[room_light]`) + `SIGHUP` | `config.toml` (`[room_light]`) + `SIGHUP` |
 | Autostart | `HKCU\...\Run` + System Tray UI | `LaunchAgent` (`com.paszeko.lumasync`) | `systemd --user` (`lumasync.service`) |
 
 ## Building from Source
@@ -102,7 +110,8 @@ If your monitor is too bright at 85% (common on 250–400 nit IPS displays):
 ---
 
 ## Troubleshooting
-- **HDR Displays:** Active Windows HDR (`Advanced Color`) displays bypass `SetDeviceGammaRamp` and DDC brightness writes automatically (`HDR (DDC skipped)` in the tray menu).
+- **Tray shows `(cap 3300K)` at night:** Stock Windows `SetDeviceGammaRamp` rejects LUT channels `< 0.50`, so LumaSync safely stays at `3300K` on the Planckian curve (avoiding a pink cast). To unlock deep `2100K–2700K` in dark rooms, use Tray → **`Blue Light`** → **`Unlock Full Warm Range (<3300K, Admin)...`** (sets `HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ICM\GdiICMGammaRange = 256`), then sign out and back in.
+- **HDR Displays:** Active Windows HDR (`Advanced Color`) displays bypass `SetDeviceGammaRamp` (original LUTs restored on transition) and DDC brightness writes automatically (`HDR (DDC skipped)` in the tray menu).
 - **Monitor shows `No DDC/CI`:** Enable **DDC/CI** in the monitor's OSD settings. Laptop internal `eDP` panels and some monitors/adapters do not expose VCP `0x10` and are skipped without error spam.
 
 ---

@@ -63,6 +63,13 @@ pub struct GeoCoordinates {
 }
 
 #[derive(Debug, Deserialize)]
+struct GeoJsResponse {
+    latitude: Option<String>,
+    longitude: Option<String>,
+    city: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
 struct IpApiResponse {
     status: Option<String>,
     lat: Option<f64>,
@@ -153,8 +160,39 @@ pub fn detect_location_once(client: &dyn HttpClient, cache_path: &Path) -> Optio
     detect_location_fresh(client, cache_path)
 }
 
-/// Queries IP geolocation unconditionally and updates `cache_path`.
+/// Queries IP geolocation unconditionally (preferring HTTPS) and updates `cache_path`.
 pub fn detect_location_fresh(client: &dyn HttpClient, cache_path: &Path) -> Option<GeoCoordinates> {
+    let coords = fetch_geojs_https(client).or_else(|| fetch_ip_api_fallback(client))?;
+    if let Some(parent) = cache_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(&coords) {
+        let _ = fs::write(cache_path, json);
+    }
+    Some(coords)
+}
+
+fn fetch_geojs_https(client: &dyn HttpClient) -> Option<GeoCoordinates> {
+    let body = client
+        .get(
+            "https://get.geojs.io/v1/ip/geo.json",
+            GEOLOCATION_TIMEOUT_MS,
+        )
+        .ok()?;
+    let parsed: GeoJsResponse = serde_json::from_str(&body).ok()?;
+    let lat: f64 = parsed.latitude?.trim().parse().ok()?;
+    let lon: f64 = parsed.longitude?.trim().parse().ok()?;
+    if !lat.is_finite() || !lon.is_finite() {
+        return None;
+    }
+    Some(GeoCoordinates {
+        latitude: lat.clamp(-89.9, 89.9),
+        longitude: lon.clamp(-180.0, 180.0),
+        city: parsed.city.filter(|c| !c.trim().is_empty()),
+    })
+}
+
+fn fetch_ip_api_fallback(client: &dyn HttpClient) -> Option<GeoCoordinates> {
     let body = client
         .get(
             "http://ip-api.com/json/?fields=status,lat,lon,city",
@@ -165,16 +203,14 @@ pub fn detect_location_fresh(client: &dyn HttpClient, cache_path: &Path) -> Opti
     if parsed.status.as_deref() != Some("success") {
         return None;
     }
-    let coords = GeoCoordinates {
-        latitude: parsed.lat?.clamp(-89.9, 89.9),
-        longitude: parsed.lon?.clamp(-180.0, 180.0),
+    let lat = parsed.lat?;
+    let lon = parsed.lon?;
+    if !lat.is_finite() || !lon.is_finite() {
+        return None;
+    }
+    Some(GeoCoordinates {
+        latitude: lat.clamp(-89.9, 89.9),
+        longitude: lon.clamp(-180.0, 180.0),
         city: parsed.city.filter(|c| !c.trim().is_empty()),
-    };
-    if let Some(parent) = cache_path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    if let Ok(json) = serde_json::to_string_pretty(&coords) {
-        let _ = fs::write(cache_path, json);
-    }
-    Some(coords)
+    })
 }

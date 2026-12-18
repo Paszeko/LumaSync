@@ -5,12 +5,36 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::sync::{Mutex, OnceLock};
 
+use windows_sys::Win32::Foundation::ERROR_SUCCESS;
 use windows_sys::Win32::Graphics::Gdi::{CreateDCW, DeleteDC, HDC};
+use windows_sys::Win32::System::Registry::{
+    HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_DWORD, RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
+};
 use windows_sys::Win32::UI::ColorSystem::{GetDeviceGammaRamp, SetDeviceGammaRamp};
+use windows_sys::Win32::UI::Shell::ShellExecuteW;
 
 use super::display_topology::DisplayInfo;
 use super::{last_os_error, to_wide_null};
+use crate::color::gdi_safe_kelvin_rgb;
 pub use crate::color::kelvin_to_rgb;
+
+const ICM_KEY: &str = "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ICM";
+
+/// Outcome summary of applying a Kelvin target across SDR displays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GammaApplyReport {
+    pub applied_kelvin: u32,
+    pub gdi_clamped: bool,
+}
+
+impl Default for GammaApplyReport {
+    fn default() -> Self {
+        Self {
+            applied_kelvin: 6500,
+            gdi_clamped: false,
+        }
+    }
+}
 
 /// Windows 256-entry 16-bit RGB gamma ramp layout (`WORD[3][256]`).
 #[repr(C)]
@@ -112,14 +136,70 @@ fn gamma_warned() -> &'static Mutex<HashSet<String>> {
     GAMMA_WARNED.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
-/// Clamps RGB multipliers to `>= 0.51` so stock Windows GDI (`SetDeviceGammaRamp`
-/// without `GdiIcmGammaRangeSet=256`) accepts the LUT without rejecting it.
-pub fn clamp_gdi_safe_rgb(mult: (f64, f64, f64)) -> (f64, f64, f64) {
-    (
-        mult.0.clamp(0.51, 1.0),
-        mult.1.clamp(0.51, 1.0),
-        mult.2.clamp(0.51, 1.0),
-    )
+struct RegGuard(HKEY);
+
+impl Drop for RegGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` was opened via `RegOpenKeyExW`.
+            unsafe {
+                RegCloseKey(self.0);
+            }
+        }
+    }
+}
+
+/// Checks read-only whether Windows `GdiICMGammaRange` is unlocked (`>= 256`),
+/// allowing `SetDeviceGammaRamp` to apply temperatures below `3300K` (e.g. `2100K-2700K`).
+pub fn is_extended_gamma_range_enabled() -> bool {
+    let key_w = to_wide_null(ICM_KEY);
+    let mut hkey: HKEY = std::ptr::null_mut();
+    // SAFETY: Null-terminated HKLM registry path opened strictly read-only.
+    let status =
+        unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, key_w.as_ptr(), 0, KEY_READ, &mut hkey) };
+    if status != ERROR_SUCCESS || hkey.is_null() {
+        return false;
+    }
+    let guard = RegGuard(hkey);
+
+    let val_w = to_wide_null("GdiICMGammaRange");
+    let mut data: u32 = 0;
+    let mut size: u32 = std::mem::size_of::<u32>() as u32;
+    let mut reg_type: u32 = 0;
+    // SAFETY: `data` buffer matches `size` for reading a `REG_DWORD`.
+    let q = unsafe {
+        RegQueryValueExW(
+            guard.0,
+            val_w.as_ptr(),
+            std::ptr::null_mut(),
+            &mut reg_type,
+            (&mut data as *mut u32).cast::<u8>(),
+            &mut size,
+        )
+    };
+    q == ERROR_SUCCESS && reg_type == REG_DWORD && size == 4 && data >= 256
+}
+
+/// Launches an elevated UAC prompt to set `HKLM\...\ICM\GdiICMGammaRange = 256` (DWORD).
+/// Requires signing out and back in (or rebooting) for Windows GDI to honor the new range.
+pub fn launch_unlock_gdi_gamma_uac() -> bool {
+    let verb = to_wide_null("runas");
+    let file = to_wide_null("reg.exe");
+    let params = to_wide_null(
+        "add \"HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ICM\" /v GdiICMGammaRange /t REG_DWORD /d 256 /f",
+    );
+    // SAFETY: Null-terminated ShellExecuteW strings requesting user-confirmed UAC elevation.
+    let res = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            file.as_ptr(),
+            params.as_ptr(),
+            std::ptr::null(),
+            1, // SW_SHOWNORMAL
+        )
+    };
+    (res as isize) > 32
 }
 
 struct DcGuard(HDC);
@@ -197,8 +277,15 @@ pub fn capture_original_if_new(gdi_device_name: &str) {
 }
 
 /// Applies `kelvin` across all active displays, bypassing any HDR-enabled display.
-pub fn apply_kelvin_to_displays(displays: &[DisplayInfo], kelvin: u32) {
+/// On stock Windows GDI rejection (`GdiICMGammaRange` unset), falls back strictly along the
+/// Planckian locus (`3300K`) instead of clamping only the blue channel (which causes a pink cast).
+pub fn apply_kelvin_to_displays(displays: &[DisplayInfo], kelvin: u32) -> GammaApplyReport {
     let mult = kelvin_to_rgb(kelvin);
+    let mut report = GammaApplyReport {
+        applied_kelvin: kelvin,
+        gdi_clamped: false,
+    };
+
     for d in displays {
         if d.is_hdr {
             log::debug!(
@@ -229,18 +316,24 @@ pub fn apply_kelvin_to_displays(displays: &[DisplayInfo], kelvin: u32) {
         let mut ok =
             unsafe { SetDeviceGammaRamp(dc.0, (&target as *const GammaRamp).cast::<c_void>()) };
         let mut applied = target;
+        let mut used_fallback = false;
+        let mut safe_k = kelvin;
 
         if ok == 0 {
             // Stock Windows GDI rejects ramps with channel multipliers < 0.50 unless
-            // `GdiIcmGammaRangeSet=256` is configured; retry with GDI-safe 0.51 floor.
-            let safe_mult = clamp_gdi_safe_rgb(mult);
-            if safe_mult != mult {
+            // `GdiICMGammaRange=256` is configured; fall back to the warmest Planckian GDI-safe Kelvin.
+            let (planck_k, safe_mult) = gdi_safe_kelvin_rgb(kelvin);
+            safe_k = planck_k;
+            if planck_k != kelvin {
                 let safe_target = multiply_ramp(&base, safe_mult);
                 // SAFETY: Valid DC and `GammaRamp` layout.
                 ok = unsafe {
                     SetDeviceGammaRamp(dc.0, (&safe_target as *const GammaRamp).cast::<c_void>())
                 };
                 applied = safe_target;
+                if ok != 0 {
+                    used_fallback = true;
+                }
             }
             if ok == 0 {
                 let linear_safe = multiply_ramp(&GammaRamp::default(), safe_mult);
@@ -249,10 +342,17 @@ pub fn apply_kelvin_to_displays(displays: &[DisplayInfo], kelvin: u32) {
                     SetDeviceGammaRamp(dc.0, (&linear_safe as *const GammaRamp).cast::<c_void>())
                 };
                 applied = linear_safe;
+                if ok != 0 && planck_k != kelvin {
+                    used_fallback = true;
+                }
             }
         }
 
         if ok != 0 {
+            if used_fallback {
+                report.gdi_clamped = true;
+                report.applied_kelvin = report.applied_kelvin.max(safe_k);
+            }
             if let Ok(mut exp) = expected_ramps().lock() {
                 exp.insert(d.gdi_device_name.clone(), applied);
             }
@@ -273,6 +373,29 @@ pub fn apply_kelvin_to_displays(displays: &[DisplayInfo], kelvin: u32) {
                 );
             }
         }
+    }
+
+    report
+}
+
+/// Restores the captured original LUT for a single display (used when a monitor switches SDR -> HDR)
+/// and clears its expected drift-check ramp so LumaSync stops touching it while HDR is active.
+pub fn restore_original_for_display(gdi_device_name: &str) {
+    if let Ok(mut exp) = expected_ramps().lock() {
+        exp.remove(gdi_device_name);
+    }
+    let orig = original_ramps()
+        .lock()
+        .ok()
+        .and_then(|g| g.get(gdi_device_name).cloned());
+    if let Some(orig) = orig
+        && let Some(dc) = create_display_dc(gdi_device_name)
+    {
+        // SAFETY: `dc.0` is valid and `orig` matches `SetDeviceGammaRamp` layout.
+        unsafe {
+            SetDeviceGammaRamp(dc.0, (&orig as *const GammaRamp).cast::<c_void>());
+        }
+        log::info!("Restored original LUT for {gdi_device_name} before HDR bypass");
     }
 }
 
@@ -433,8 +556,12 @@ mod tests {
     }
 
     #[test]
-    fn gdi_safe_clamp_enforces_half_scale_floor() {
-        assert_eq!(clamp_gdi_safe_rgb((1.0, 0.72, 0.28)), (1.0, 0.72, 0.51));
-        assert_eq!(clamp_gdi_safe_rgb((1.0, 0.90, 0.80)), (1.0, 0.90, 0.80));
+    fn gdi_safe_fallback_preserves_planckian_warm_white() {
+        let (eff_k, (r, g, b)) = gdi_safe_kelvin_rgb(2100);
+        assert_eq!(eff_k, 3300);
+        assert_eq!(r, 1.0);
+        assert!(g > b + 0.15, "magenta shift detected: g={g}, b={b}");
+        assert!(b >= 0.51);
+        assert_eq!(gdi_safe_kelvin_rgb(4800).0, 4800);
     }
 }

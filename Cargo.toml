@@ -1,6 +1,6 @@
 [package]
 name = "lumasync"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "Native, ultra-lightweight cross-platform solar/weather Dark-Light mode, circadian blue-light filter, and DDC/CI brightness controller"
 

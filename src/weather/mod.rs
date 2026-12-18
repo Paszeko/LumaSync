@@ -47,10 +47,22 @@ pub trait WeatherProvider: Send + Sync {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct CachedForecastPayload {
     fetched_at_utc: DateTime<Utc>,
+    #[serde(default)]
+    imgw_fetched_at_utc: Option<DateTime<Utc>>,
     latitude: f64,
     longitude: f64,
     hourly: Vec<HourlyForecast>,
     imgw: Option<ImgwObservation>,
+}
+
+const IMGW_MAX_AGE_MINUTES: i64 = 75;
+
+fn fresh_imgw(payload: &CachedForecastPayload, now: DateTime<Utc>) -> Option<ImgwObservation> {
+    let obs = payload.imgw.as_ref()?;
+    let stamp = payload
+        .imgw_fetched_at_utc
+        .unwrap_or(payload.fetched_at_utc);
+    ((now - stamp) <= Duration::minutes(IMGW_MAX_AGE_MINUTES)).then(|| obs.clone())
 }
 
 /// Cached Open-Meteo + IMGW-PIB weather provider with 48h offline fallback.
@@ -71,6 +83,34 @@ impl<C: HttpClient> CachedWeatherProvider<C> {
 
     pub fn with_default_cache(client: C) -> Self {
         Self::new(client, default_cache_dir())
+    }
+
+    /// Reads an existing disk cache sample synchronously without performing any network I/O
+    /// (used at startup to avoid an overcast Light->Dark flash before the first HTTP refresh).
+    pub fn load_cached_sample_sync(
+        &self,
+        lat: f64,
+        lon: f64,
+        now: DateTime<Utc>,
+        cfg: &Config,
+    ) -> Option<WeatherSample> {
+        if !cfg.weather.enabled {
+            return None;
+        }
+        let payload = self.load_disk_cache()?;
+        if (payload.latitude - lat).abs() >= 0.05 || (payload.longitude - lon).abs() >= 0.05 {
+            return None;
+        }
+        let forecast = interpolate_hourly(&payload.hourly, now)?;
+        let imgw = fresh_imgw(&payload, now);
+        if let Ok(mut guard) = self.ram_cache.lock() {
+            *guard = Some(payload);
+        }
+        Some(WeatherSample {
+            forecast,
+            imgw,
+            from_cache: true,
+        })
     }
 
     fn weather_cache_path(&self) -> PathBuf {
@@ -146,6 +186,7 @@ impl<C: HttpClient> WeatherProvider for CachedWeatherProvider<C> {
 
                     let payload = CachedForecastPayload {
                         fetched_at_utc: now,
+                        imgw_fetched_at_utc: imgw.as_ref().map(|_| now),
                         latitude: lat,
                         longitude: lon,
                         hourly,
@@ -171,9 +212,10 @@ impl<C: HttpClient> WeatherProvider for CachedWeatherProvider<C> {
         }
 
         let forecast = interpolate_hourly(&payload.hourly, now)?;
+        let imgw = fresh_imgw(&payload, now);
         Some(WeatherSample {
             forecast,
-            imgw: payload.imgw,
+            imgw,
             from_cache: is_fresh,
         })
     }
@@ -476,6 +518,21 @@ mod tests {
             .get_sample(52.2297, 21.0122, t2, &cfg, true)
             .expect("stale disk cache fallback");
         assert!((s3.forecast.shortwave_radiation_wm2 - 420.0).abs() < 1e-6);
+
+        // Synchronous startup cache load succeeds with zero HTTP calls while IMGW is fresh (30 min old)
+        let sync_fresh = failing_provider
+            .load_cached_sample_sync(52.2297, 21.0122, t2, &cfg)
+            .expect("sync fresh cache");
+        assert!(sync_fresh.from_cache);
+        assert!(sync_fresh.imgw.is_some());
+
+        // After 90 minutes (> 75 min TTL), IMGW storm observation expires while Open-Meteo remains valid
+        let t_late = Utc.with_ymd_and_hms(2026, 6, 21, 13, 0, 0).unwrap();
+        let sync_stale_imgw = failing_provider
+            .load_cached_sample_sync(52.2297, 21.0122, t_late, &cfg)
+            .expect("sync stale-imgw cache");
+        assert!(sync_stale_imgw.imgw.is_none());
+        assert!((sync_stale_imgw.forecast.shortwave_radiation_wm2 - 400.0).abs() < 1e-6);
 
         let _ = fs::remove_dir_all(&dir);
     }

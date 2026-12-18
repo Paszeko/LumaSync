@@ -1,6 +1,11 @@
 //! OS-independent calibrated Planckian / Tanner Helland Kelvin-to-RGB conversion
 //! shared by Windows (GDI LUT), macOS (CoreGraphics), and Linux (X11/Wayland).
 
+/// Lowest Planckian color temperature whose normalized Tanner Helland RGB multipliers
+/// stay at or above `0.51` on every channel (required by stock Windows `SetDeviceGammaRamp`
+/// without `GdiICMGammaRange = 256`).
+pub const GDI_SAFE_MIN_KELVIN: u32 = 3300;
+
 /// Calibrated Planckian / Tanner Helland RGB multipliers (`[0.0..=1.0]`) for `1800K..=6500K`,
 /// normalized so `6500K` produces exact `(1.0, 1.0, 1.0)`.
 pub fn kelvin_to_rgb(kelvin: u32) -> (f64, f64, f64) {
@@ -17,6 +22,22 @@ pub fn kelvin_to_rgb(kelvin: u32) -> (f64, f64, f64) {
     let g = (g_raw / g_65).clamp(0.0, 1.0);
     let b = (b_raw / b_65).clamp(0.0, 1.0);
     (r, g, b)
+}
+
+/// Returns a GDI-safe `(effective_kelvin, (r, g, b))` pair strictly on the Planckian locus,
+/// avoiding the pink/magenta cast caused by clamping only the blue channel to `0.51`.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn gdi_safe_kelvin_rgb(kelvin: u32) -> (u32, (f64, f64, f64)) {
+    let eff = kelvin.clamp(GDI_SAFE_MIN_KELVIN, 6500);
+    (eff, kelvin_to_rgb(eff))
+}
+
+/// Estimated relative photopic luminance transmittance (`0.0..=1.0`) for an sRGB (`gamma = 2.2`)
+/// display after applying the Kelvin LUT multipliers.
+#[cfg(test)]
+pub fn estimated_photopic_transmittance(kelvin: u32) -> f64 {
+    let (r, g, b) = kelvin_to_rgb(kelvin);
+    0.2126 * r.powf(2.2) + 0.7152 * g.powf(2.2) + 0.0722 * b.powf(2.2)
 }
 
 fn raw_helland_rgb(kelvin: f64) -> (f64, f64, f64) {
@@ -55,6 +76,35 @@ mod tests {
             assert!(r >= g && g >= b, "unexpected channel order at {k}K");
             assert!(b <= prev_b + 1e-6, "blue not monotonic at {k}K");
             prev_b = b;
+        }
+    }
+
+    #[test]
+    fn gdi_safe_fallback_stays_on_planckian_locus_without_magenta() {
+        let (k_low, (r, g, b)) = gdi_safe_kelvin_rgb(2100);
+        assert_eq!(k_low, GDI_SAFE_MIN_KELVIN);
+        assert_eq!(r, 1.0);
+        assert!(b >= 0.51, "blue channel {b} below GDI limit");
+        assert!(
+            g - b > 0.15,
+            "expected warm white without magenta: g={g}, b={b}"
+        );
+
+        let (k_mid, rgb_mid) = gdi_safe_kelvin_rgb(4800);
+        assert_eq!(k_mid, 4800);
+        assert_eq!(rgb_mid, kelvin_to_rgb(4800));
+    }
+
+    #[test]
+    fn photopic_transmittance_decreases_monotonically_with_warming() {
+        assert!((estimated_photopic_transmittance(6500) - 1.0).abs() < 1e-6);
+        let t_2100 = estimated_photopic_transmittance(2100);
+        assert!((0.38..=0.45).contains(&t_2100), "got {t_2100}");
+        let mut prev = 1.01;
+        for k in (1800..=6500).rev().step_by(200) {
+            let t = estimated_photopic_transmittance(k);
+            assert!(t <= prev + 1e-6, "non-monotonic transmittance at {k}K");
+            prev = t;
         }
     }
 }

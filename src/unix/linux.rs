@@ -16,6 +16,8 @@ use crate::engine::{AutoPauseKind, DecisionEngine, Theme};
 enum GammaBackendKind {
     Hyprsunset,
     Gammastep,
+    Sct,
+    Redshift,
     Xrandr,
     None,
 }
@@ -54,6 +56,10 @@ impl LinuxPlatform {
             GammaBackendKind::Hyprsunset
         } else if is_wayland && command_exists("gammastep") {
             GammaBackendKind::Gammastep
+        } else if is_x11 && command_exists("sct") {
+            GammaBackendKind::Sct
+        } else if is_x11 && command_exists("redshift") {
+            GammaBackendKind::Redshift
         } else if is_x11 && command_exists("xrandr") {
             GammaBackendKind::Xrandr
         } else {
@@ -134,6 +140,14 @@ impl LinuxPlatform {
             }
             GammaBackendKind::Gammastep => {
                 let _ = Command::new("gammastep")
+                    .args(["-P", "-O", &kelvin.to_string()])
+                    .status();
+            }
+            GammaBackendKind::Sct => {
+                let _ = Command::new("sct").arg(kelvin.to_string()).status();
+            }
+            GammaBackendKind::Redshift => {
+                let _ = Command::new("redshift")
                     .args(["-P", "-O", &kelvin.to_string()])
                     .status();
             }
@@ -252,11 +266,21 @@ pub fn restore_gamma() {
             return;
         }
     }
-    if std::env::var_os("DISPLAY").is_some() && command_exists("xrandr") {
-        for output in list_xrandr_outputs() {
-            let _ = Command::new("xrandr")
-                .args(["--output", &output, "--gamma", "1.0:1.0:1.0"])
-                .status();
+    if std::env::var_os("DISPLAY").is_some() {
+        if command_exists("sct") {
+            let _ = Command::new("sct").status();
+            return;
+        }
+        if command_exists("redshift") {
+            let _ = Command::new("redshift").arg("-x").status();
+            return;
+        }
+        if command_exists("xrandr") {
+            for output in list_xrandr_outputs() {
+                let _ = Command::new("xrandr")
+                    .args(["--output", &output, "--gamma", "1.0:1.0:1.0"])
+                    .status();
+            }
         }
     }
 }

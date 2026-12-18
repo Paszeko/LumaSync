@@ -8,7 +8,7 @@ use std::f64::consts::PI;
 
 use chrono::{DateTime, Duration, NaiveTime, Timelike, Utc};
 
-use crate::config::{Config, MonitorDdcOverride, ThemeMode};
+use crate::config::{Config, MonitorDdcOverride, RoomLightMode, RoomThemePolicy, ThemeMode};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Theme {
@@ -21,6 +21,7 @@ pub enum ThemeReason {
     Daylight,
     Night,
     OvercastDark,
+    LightRoom,
     ForcedLight,
     ForcedDark,
 }
@@ -31,6 +32,7 @@ impl ThemeReason {
             Self::Daylight => "Daylight",
             Self::Night => "Night",
             Self::OvercastDark => "Overcast",
+            Self::LightRoom => "Light Room",
             Self::ForcedLight => "Forced Light",
             Self::ForcedDark => "Forced Dark",
         }
@@ -82,6 +84,7 @@ pub struct EvalInput {
 pub struct EngineDecision {
     pub theme: Theme,
     pub theme_reason: ThemeReason,
+    pub room_light_mode: RoomLightMode,
     pub target_kelvin: u32,
     pub should_apply_kelvin: bool,
     pub global_brightness_pct: u8,
@@ -97,6 +100,8 @@ pub struct DecisionEngine {
     pub theme: Theme,
     pub theme_reason: ThemeReason,
     pub theme_override: Option<ThemeMode>,
+    pub room_light_mode: RoomLightMode,
+    pub last_active_room_preset: RoomLightMode,
     pub blue_light_mode: BlueLightMode,
     pub ddc_mode: DdcMode,
     dark_condition_since: Option<DateTime<Utc>>,
@@ -117,6 +122,8 @@ impl DecisionEngine {
             theme: Theme::Light,
             theme_reason: ThemeReason::Daylight,
             theme_override: None,
+            room_light_mode: RoomLightMode::Off,
+            last_active_room_preset: RoomLightMode::Warm,
             blue_light_mode: BlueLightMode::Active,
             ddc_mode: DdcMode::Auto,
             dark_condition_since: None,
@@ -132,6 +139,29 @@ impl DecisionEngine {
         if mode == ThemeMode::Auto {
             self.dark_condition_since = None;
         }
+    }
+
+    pub fn set_room_light_mode(&mut self, mode: RoomLightMode) {
+        self.room_light_mode = mode;
+        if mode.is_lit() {
+            self.last_active_room_preset = mode;
+        }
+        self.last_applied_kelvin = None;
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn toggle_light_room(&mut self, fallback_preset: RoomLightMode) -> RoomLightMode {
+        let next = if self.room_light_mode.is_lit() {
+            RoomLightMode::Off
+        } else if self.last_active_room_preset.is_lit() {
+            self.last_active_room_preset
+        } else if fallback_preset.is_lit() {
+            fallback_preset
+        } else {
+            RoomLightMode::Warm
+        };
+        self.set_room_light_mode(next);
+        next
     }
 
     #[cfg_attr(not(windows), allow(dead_code))]
@@ -152,7 +182,8 @@ impl DecisionEngine {
         self.last_applied_kelvin = Some(kelvin);
     }
 
-    /// Evaluates theme hysteresis, circadian Kelvin target, and global DDC brightness.
+    /// Evaluates theme hysteresis, circadian Kelvin target, room-lighting adjustments,
+    /// and global DDC brightness.
     pub fn evaluate(&mut self, input: &EvalInput, cfg: &Config) -> EngineDecision {
         // Expire timed pauses automatically.
         if let BlueLightMode::PausedUntil(until) = self.blue_light_mode
@@ -171,9 +202,18 @@ impl DecisionEngine {
         {
             self.ddc_mode = DdcMode::Auto;
         }
+        // Automatically reset Light Room Mode back to Dark Room after sunrise.
+        if cfg.room_light.auto_reset_at_dawn
+            && self.room_light_mode.is_lit()
+            && self.last_solar_elevation <= 0.0
+            && input.solar_elevation_deg > 0.0
+        {
+            self.room_light_mode = RoomLightMode::Off;
+            self.last_applied_kelvin = None;
+        }
         self.last_solar_elevation = input.solar_elevation_deg;
 
-        // 1. Theme state machine with Schmitt-trigger hysteresis
+        // 1. Theme state machine with Schmitt-trigger hysteresis + optional Room Light policy
         let effective_mode = self.theme_override.unwrap_or(cfg.theme.mode);
         self.update_theme(
             effective_mode,
@@ -183,25 +223,41 @@ impl DecisionEngine {
             cfg,
         );
 
-        // 2. Circadian Kelvin curve
+        // 2. Circadian Kelvin curve + Room Light Mode harmonization
         let user_blue_paused =
             !cfg.circadian.enabled || !matches!(self.blue_light_mode, BlueLightMode::Active);
         let auto_paused = input.auto_pause.is_paused();
         let blue_light_paused = user_blue_paused || auto_paused;
 
+        let is_overcast_dark = self.theme_reason == ThemeReason::OvercastDark
+            || (self.theme_reason == ThemeReason::LightRoom && input.solar_elevation_deg > 0.0);
+
         let scheduled_kelvin = compute_circadian_kelvin(
             input.solar_elevation_deg,
             input.local_time,
-            self.theme_reason == ThemeReason::OvercastDark,
+            is_overcast_dark,
+            cfg,
+        );
+        let effective_scheduled_kelvin = apply_room_light_kelvin(
+            scheduled_kelvin,
+            input.solar_elevation_deg,
+            input.local_time,
+            is_overcast_dark,
+            self.room_light_mode,
             cfg,
         );
 
         let target_kelvin = if user_blue_paused || input.auto_pause == AutoPauseKind::ExcludedApp {
             6500
         } else if input.auto_pause == AutoPauseKind::GameOrFullscreen {
-            scheduled_kelvin.max(cfg.pause.game_kelvin)
+            let game_k = if self.room_light_mode == RoomLightMode::Neutral {
+                cfg.pause.game_kelvin.max(6000)
+            } else {
+                cfg.pause.game_kelvin
+            };
+            effective_scheduled_kelvin.max(game_k)
         } else {
-            scheduled_kelvin
+            effective_scheduled_kelvin
         };
 
         let should_apply_kelvin = match self.last_applied_kelvin {
@@ -212,35 +268,45 @@ impl DecisionEngine {
             }
         };
 
-        // 3. Hardware DDC brightness curve
+        // 3. Hardware DDC brightness curve + Room Light Mode floor compensation
         let ddc_user_active = cfg.ddc.enabled && matches!(self.ddc_mode, DdcMode::Auto);
         let scheduled_factor =
             compute_brightness_factor(input.solar_elevation_deg, input.estimated_lux, cfg);
-        let (ddc_active, brightness_factor, global_brightness_pct) = if input.auto_pause
-            == AutoPauseKind::GameOrFullscreen
+        let effective_scheduled_factor = apply_room_light_brightness_factor(
+            scheduled_factor,
+            input.local_time,
+            self.room_light_mode,
+            cfg,
+        );
+
+        let (ddc_active, brightness_factor) = if input.auto_pause == AutoPauseKind::GameOrFullscreen
             && cfg.pause.boost_ddc_on_pause
             && ddc_user_active
         {
-            let factor = scheduled_factor.max(cfg.pause.game_brightness_factor);
-            let span = f64::from(
-                cfg.ddc
-                    .sunny_brightness
-                    .saturating_sub(cfg.ddc.night_brightness),
-            );
-            let pct = (f64::from(cfg.ddc.night_brightness) + factor * span)
-                .round()
-                .clamp(0.0, 100.0) as u8;
-            (true, factor, pct)
+            let game_f = match self.room_light_mode {
+                RoomLightMode::Off => cfg.pause.game_brightness_factor,
+                RoomLightMode::Warm => cfg.pause.game_brightness_factor.max(0.75),
+                RoomLightMode::Neutral => cfg.pause.game_brightness_factor.max(0.85),
+            };
+            (true, effective_scheduled_factor.max(game_f))
         } else {
             let active = ddc_user_active && !(auto_paused && cfg.pause.freeze_ddc_on_pause);
-            let pct =
-                compute_global_brightness(input.solar_elevation_deg, input.estimated_lux, cfg);
-            (active, scheduled_factor, pct)
+            (active, effective_scheduled_factor)
         };
+
+        let span = f64::from(
+            cfg.ddc
+                .sunny_brightness
+                .saturating_sub(cfg.ddc.night_brightness),
+        );
+        let global_brightness_pct = (f64::from(cfg.ddc.night_brightness) + brightness_factor * span)
+            .round()
+            .clamp(0.0, 100.0) as u8;
 
         EngineDecision {
             theme: self.theme,
             theme_reason: self.theme_reason,
+            room_light_mode: self.room_light_mode,
             target_kelvin,
             should_apply_kelvin,
             global_brightness_pct,
@@ -302,45 +368,71 @@ impl DecisionEngine {
             ThemeMode::Auto => {}
         }
 
-        // Immediate night switch at or below horizon.
+        // First compute the natural solar + weather theme state.
         if elevation <= 0.0 {
             self.theme = Theme::Dark;
             self.theme_reason = ThemeReason::Night;
             self.dark_condition_since = None;
-            return;
-        }
-
-        match self.theme {
-            Theme::Light => {
+        } else {
+            if self.theme_reason == ThemeReason::LightRoom {
+                // Re-evaluate immediately against outdoor light if Light Room was just toggled off
+                // or switched to a preset with KeepAuto/ForceDark.
                 if lux < cfg.weather.dark_threshold_lux {
-                    let since = *self.dark_condition_since.get_or_insert(now);
-                    let required = Duration::minutes(i64::from(cfg.weather.debounce_minutes));
-                    if (now - since) >= required {
-                        self.theme = Theme::Dark;
-                        self.theme_reason = ThemeReason::OvercastDark;
-                    }
-                } else {
+                    self.theme = Theme::Dark;
+                    self.theme_reason = ThemeReason::OvercastDark;
                     self.dark_condition_since = None;
-                    if self.theme_reason == ThemeReason::ForcedLight {
-                        self.theme_reason = ThemeReason::Daylight;
-                    }
-                }
-            }
-            Theme::Dark => {
-                // Recovery requires BOTH strong daylight (> light_threshold) AND sun > 2 deg.
-                if elevation > 2.0 && lux > cfg.weather.light_threshold_lux {
+                } else {
                     self.theme = Theme::Light;
                     self.theme_reason = ThemeReason::Daylight;
                     self.dark_condition_since = None;
-                } else if self.theme_reason == ThemeReason::ForcedDark {
-                    // Switching back from ForceDark to Auto re-evaluates immediately.
-                    if elevation > 2.0 && lux >= cfg.weather.dark_threshold_lux {
-                        self.theme = Theme::Light;
-                        self.theme_reason = ThemeReason::Daylight;
+                }
+            }
+
+            match self.theme {
+                Theme::Light => {
+                    if lux < cfg.weather.dark_threshold_lux {
+                        let since = *self.dark_condition_since.get_or_insert(now);
+                        let required = Duration::minutes(i64::from(cfg.weather.debounce_minutes));
+                        if (now - since) >= required {
+                            self.theme = Theme::Dark;
+                            self.theme_reason = ThemeReason::OvercastDark;
+                        }
                     } else {
-                        self.theme_reason = ThemeReason::OvercastDark;
+                        self.dark_condition_since = None;
+                        if self.theme_reason == ThemeReason::ForcedLight {
+                            self.theme_reason = ThemeReason::Daylight;
+                        }
                     }
                 }
+                Theme::Dark => {
+                    // Recovery requires BOTH strong daylight (> light_threshold) AND sun > 2 deg.
+                    if elevation > 2.0 && lux > cfg.weather.light_threshold_lux {
+                        self.theme = Theme::Light;
+                        self.theme_reason = ThemeReason::Daylight;
+                        self.dark_condition_since = None;
+                    } else if self.theme_reason == ThemeReason::ForcedDark {
+                        // Switching back from ForceDark to Auto re-evaluates immediately.
+                        if elevation > 2.0 && lux >= cfg.weather.dark_threshold_lux {
+                            self.theme = Theme::Light;
+                            self.theme_reason = ThemeReason::Daylight;
+                        } else {
+                            self.theme_reason = ThemeReason::OvercastDark;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Apply room-lighting theme policy when outdoor conditions are dark (Night / OvercastDark).
+        if self.room_light_mode.is_lit() && self.theme == Theme::Dark {
+            let policy = match self.room_light_mode {
+                RoomLightMode::Warm => cfg.room_light.warm_theme,
+                RoomLightMode::Neutral => cfg.room_light.neutral_theme,
+                RoomLightMode::Off => RoomThemePolicy::KeepAuto,
+            };
+            if policy == RoomThemePolicy::ForceLight {
+                self.theme = Theme::Light;
+                self.theme_reason = ThemeReason::LightRoom;
             }
         }
     }
@@ -358,6 +450,58 @@ fn lerp_u32(a: u32, b: u32, t: f64) -> u32 {
     (fa + (fb - fa) * t.clamp(0.0, 1.0)).round() as u32
 }
 
+struct SleepCycleMetrics {
+    wake_cycle_len: f64,
+    sleep_cycle_len: f64,
+    since_wake: f64,
+    until_wake: f64,
+    dlmo_start: f64,
+}
+
+fn sleep_cycle_metrics(local_time: NaiveTime, cfg: &Config) -> SleepCycleMetrics {
+    let sleep_min = time_to_minutes(cfg.sleep_naive_time());
+    let wake_min = time_to_minutes(cfg.wake_naive_time());
+    let now_min = time_to_minutes(local_time);
+
+    // Express time relative to `wake_time` in `[0, 1440)` minutes so midnight crossings work uniformly.
+    let wake_cycle_len = (sleep_min - wake_min).rem_euclid(1440.0).max(60.0);
+    let sleep_cycle_len = (1440.0 - wake_cycle_len).max(60.0);
+    let since_wake = (now_min - wake_min).rem_euclid(1440.0);
+    let dlmo_lead =
+        f64::from(cfg.circadian.dlmo_lead_minutes).min((wake_cycle_len - 30.0).max(1.0));
+    let dlmo_start = (wake_cycle_len - dlmo_lead).max(30.0);
+    let until_wake = (1440.0 - since_wake).rem_euclid(1440.0);
+
+    SleepCycleMetrics {
+        wake_cycle_len,
+        sleep_cycle_len,
+        since_wake,
+        until_wake,
+        dlmo_start,
+    }
+}
+
+/// Smooth DLMO wind-down progress in `[0.0, 1.0]`:
+/// `0.0` during daytime, ramping cosine `0.0 -> 1.0` over `dlmo_lead_minutes` before `sleep_time`,
+/// `1.0` through the night, and ramping back `1.0 -> 0.0` over `[wake - 60 min, wake + 30 min]`.
+pub fn compute_dlmo_progress(local_time: NaiveTime, cfg: &Config) -> f64 {
+    let m = sleep_cycle_metrics(local_time, cfg);
+    if m.since_wake <= 30.0 {
+        return 1.0 - smooth_cosine((60.0 + m.since_wake) / 90.0);
+    }
+    if m.until_wake <= 60.0 {
+        return 1.0 - smooth_cosine((60.0 - m.until_wake) / 90.0);
+    }
+    if m.since_wake < m.dlmo_start {
+        0.0
+    } else if m.since_wake <= m.wake_cycle_len {
+        let span = (m.wake_cycle_len - m.dlmo_start).max(1.0);
+        smooth_cosine((m.since_wake - m.dlmo_start) / span)
+    } else {
+        1.0
+    }
+}
+
 /// Computes target circadian color temperature in Kelvin (`1800..=6500`).
 pub fn compute_circadian_kelvin(
     solar_elevation_deg: f64,
@@ -372,59 +516,46 @@ pub fn compute_circadian_kelvin(
         c.day_kelvin
     };
 
-    let solar_k = if solar_elevation_deg >= 10.0 {
+    let golden_top = c.golden_hour_elevation_deg.max(2.0);
+    let solar_k = if solar_elevation_deg >= golden_top {
         day_base
     } else if solar_elevation_deg <= -6.0 {
         c.twilight_kelvin
     } else {
-        let u = smooth_cosine((solar_elevation_deg - (-6.0)) / 16.0);
+        let span = (golden_top - (-6.0)).max(1.0);
+        let u = smooth_cosine((solar_elevation_deg - (-6.0)) / span);
         lerp_u32(c.twilight_kelvin, day_base, u)
     };
 
-    let sleep_min = time_to_minutes(cfg.sleep_naive_time());
-    let wake_min = time_to_minutes(cfg.wake_naive_time());
-    let now_min = time_to_minutes(local_time);
-
-    // Express time relative to `wake_time` in `[0, 1440)` minutes so midnight crossings work uniformly.
-    let wake_cycle_len = (sleep_min - wake_min).rem_euclid(1440.0).max(60.0);
-    let sleep_cycle_len = (1440.0 - wake_cycle_len).max(60.0);
-    let since_wake = (now_min - wake_min).rem_euclid(1440.0);
+    let m = sleep_cycle_metrics(local_time, cfg);
 
     // Windows in minutes:
     // - Dawn wake ramp: [wake - 60, wake + 30]
-    // - Pre-sleep DLMO ramp: [sleep - 150, sleep]
+    // - Pre-sleep DLMO ramp: [sleep - dlmo_lead_minutes, sleep] (continuous from `solar_k`)
     // - Post-sleep settle: [sleep, sleep + 30]
     // - Deep night: [sleep + 30, wake - 60]
-    let dlmo_start = (wake_cycle_len - 150.0).max(30.0);
-    let until_wake = (1440.0 - since_wake).rem_euclid(1440.0);
-
-    if since_wake <= 30.0 {
-        // Second part of dawn ramp: [wake, wake + 30] -> progress in [2/3, 1.0]
-        let progress = (60.0 + since_wake) / 90.0;
+    if m.since_wake <= 30.0 {
+        let progress = (60.0 + m.since_wake) / 90.0;
         let u = smooth_cosine(progress);
         return lerp_u32(c.night_kelvin, solar_k, u);
     }
 
-    if until_wake <= 60.0 {
-        // First part of dawn ramp: [wake - 60, wake] -> progress in [0.0, 2/3]
-        let progress = (60.0 - until_wake) / 90.0;
+    if m.until_wake <= 60.0 {
+        let progress = (60.0 - m.until_wake) / 90.0;
         let u = smooth_cosine(progress);
         return lerp_u32(c.night_kelvin, solar_k, u);
     }
 
-    if since_wake < dlmo_start {
-        // Daytime tracking: purely solar + overcast mild warming.
+    if m.since_wake < m.dlmo_start {
         solar_k
-    } else if since_wake <= wake_cycle_len {
-        // Pre-sleep DLMO window: 2.5h before sleep_time -> presleep_kelvin (2700K)
-        let span = (wake_cycle_len - dlmo_start).max(1.0);
-        let u = smooth_cosine((since_wake - dlmo_start) / span);
-        let dlmo_k = lerp_u32(c.twilight_kelvin, c.presleep_kelvin, u);
-        solar_k.min(dlmo_k)
+    } else if m.since_wake <= m.wake_cycle_len {
+        let span = (m.wake_cycle_len - m.dlmo_start).max(1.0);
+        let u = smooth_cosine((m.since_wake - m.dlmo_start) / span);
+        // Interpolate from the live `solar_k` down to `presleep_kelvin` to avoid any summer cliff jump.
+        lerp_u32(solar_k, c.presleep_kelvin, u).min(solar_k)
     } else {
-        // After sleep_time: settle over 30 min from presleep_kelvin -> night_kelvin
-        let since_sleep = since_wake - wake_cycle_len;
-        let settle_span = (sleep_cycle_len * 0.25).clamp(1.0, 30.0);
+        let since_sleep = m.since_wake - m.wake_cycle_len;
+        let settle_span = (m.sleep_cycle_len * 0.25).clamp(1.0, 30.0);
         if since_sleep < settle_span {
             let u = smooth_cosine(since_sleep / settle_span);
             lerp_u32(c.presleep_kelvin, c.night_kelvin, u).min(solar_k)
@@ -432,6 +563,68 @@ pub fn compute_circadian_kelvin(
             c.night_kelvin
         }
     }
+}
+
+/// Harmonizes color temperature with an active evening/night room ceiling light (`Light Room Mode`).
+/// Preserves bright sunny daylight priority while preventing overly dim/orange screens under a lit chandelier.
+pub fn apply_room_light_kelvin(
+    scheduled_kelvin: u32,
+    solar_elevation_deg: f64,
+    local_time: NaiveTime,
+    is_overcast_dark: bool,
+    room_mode: RoomLightMode,
+    cfg: &Config,
+) -> u32 {
+    let (evening_k, night_k, overcast_k) = match room_mode {
+        RoomLightMode::Off => return scheduled_kelvin,
+        RoomLightMode::Warm => (
+            cfg.room_light.warm_evening_kelvin,
+            cfg.room_light.warm_night_kelvin,
+            cfg.room_light.warm_overcast_kelvin,
+        ),
+        RoomLightMode::Neutral => (
+            cfg.room_light.neutral_evening_kelvin,
+            cfg.room_light.neutral_night_kelvin,
+            cfg.room_light.neutral_overcast_kelvin,
+        ),
+    };
+
+    let p = compute_dlmo_progress(local_time, cfg);
+    let room_k = lerp_u32(evening_k, night_k, p);
+
+    if is_overcast_dark && solar_elevation_deg > 0.0 {
+        let day_weight =
+            smooth_cosine(solar_elevation_deg / cfg.circadian.golden_hour_elevation_deg.max(1.0));
+        let overcast_target = lerp_u32(overcast_k, room_k, p);
+        lerp_u32(room_k, overcast_target, day_weight)
+    } else {
+        scheduled_kelvin.max(room_k)
+    }
+}
+
+/// Raises the minimum normalized DDC brightness factor (`0.0..=1.0`) when a room ceiling light is on,
+/// compensating for LUT photopic transmittance loss and maintaining a balanced surround ratio (~3:1).
+pub fn apply_room_light_brightness_factor(
+    scheduled_factor: f64,
+    local_time: NaiveTime,
+    room_mode: RoomLightMode,
+    cfg: &Config,
+) -> f64 {
+    let (evening_f, night_f) = match room_mode {
+        RoomLightMode::Off => return scheduled_factor,
+        RoomLightMode::Warm => (
+            cfg.room_light.warm_brightness_factor,
+            cfg.room_light.warm_night_brightness_factor,
+        ),
+        RoomLightMode::Neutral => (
+            cfg.room_light.neutral_brightness_factor,
+            cfg.room_light.neutral_night_brightness_factor,
+        ),
+    };
+
+    let p = compute_dlmo_progress(local_time, cfg);
+    let room_f = evening_f + (night_f - evening_f) * p;
+    scheduled_factor.max(room_f).clamp(0.0, 1.0)
 }
 
 fn time_to_minutes(t: NaiveTime) -> f64 {
@@ -458,6 +651,7 @@ pub fn compute_brightness_factor(solar_elevation_deg: f64, lux: f64, cfg: &Confi
 }
 
 /// Computes global hardware brightness target (`0..=100%`) from solar elevation & lux.
+#[cfg(test)]
 pub fn compute_global_brightness(solar_elevation_deg: f64, lux: f64, cfg: &Config) -> u8 {
     let d = &cfg.ddc;
     let factor = compute_brightness_factor(solar_elevation_deg, lux, cfg);
@@ -627,16 +821,16 @@ mod tests {
             5800
         );
 
-        // Golden hour / civil twilight monotonic reduction (10 deg -> -6 deg)
-        let k_10 = compute_circadian_kelvin(10.0, local(18, 0), false, &cfg);
-        let k_2 = compute_circadian_kelvin(2.0, local(19, 0), false, &cfg);
-        let k_neg6 = compute_circadian_kelvin(-6.0, local(20, 0), false, &cfg);
-        assert_eq!(k_10, 6500);
-        assert!(k_2 < k_10 && k_2 > k_neg6);
+        // Golden hour / civil twilight monotonic reduction (6 deg -> -6 deg)
+        let k_6 = compute_circadian_kelvin(6.0, local(18, 0), false, &cfg);
+        let k_0 = compute_circadian_kelvin(0.0, local(19, 0), false, &cfg);
+        let k_neg6 = compute_circadian_kelvin(-6.0, local(19, 55), false, &cfg);
+        assert_eq!(k_6, 6500);
+        assert!(k_0 < k_6 && k_0 > k_neg6);
         assert_eq!(k_neg6, 3600);
 
-        // Pre-sleep DLMO window (20:30 -> 23:00): 3600K -> 2700K
-        let k_dlmo_mid = compute_circadian_kelvin(-10.0, local(21, 45), false, &cfg);
+        // Pre-sleep DLMO window (20:00 -> 23:00, 3h lead): 3600K -> 2700K
+        let k_dlmo_mid = compute_circadian_kelvin(-10.0, local(21, 30), false, &cfg);
         let k_sleep = compute_circadian_kelvin(-15.0, local(23, 0), false, &cfg);
         assert!(k_dlmo_mid < 3600 && k_dlmo_mid > 2700);
         assert_eq!(k_sleep, 2700);
@@ -855,5 +1049,237 @@ mod tests {
         );
         assert_eq!(auto_after_light.theme, Theme::Light);
         assert_eq!(auto_after_light.theme_reason, ThemeReason::Daylight);
+    }
+
+    #[test]
+    fn warsaw_summer_and_winter_24h_curve_has_no_cliff_jumps() {
+        let cfg = Config::default();
+
+        for (month, day, tz_offset_h) in [(6, 21, 2), (12, 21, 1)] {
+            let mut prev_k: Option<u32> = None;
+            for mins in 0..1440 {
+                let hh = (mins / 60) as u32;
+                let mm = (mins % 60) as u32;
+                let local_dt = NaiveTime::from_hms_opt(hh, mm, 0).unwrap();
+                let utc_dt = Utc.with_ymd_and_hms(2026, month, day, hh, mm, 0).unwrap()
+                    - Duration::hours(tz_offset_h);
+                let elev =
+                    crate::solar::calculate_solar_position(utc_dt, 52.2297, 21.0122).elevation_deg;
+                let k = compute_circadian_kelvin(elev, local_dt, false, &cfg);
+                if let Some(pk) = prev_k {
+                    assert!(
+                        pk.abs_diff(k) <= 120,
+                        "cliff jump on {month:02}-{day:02} at {hh:02}:{mm:02} (elev {elev:.1}): {pk}K -> {k}K"
+                    );
+                }
+                prev_k = Some(k);
+            }
+        }
+
+        // Verify December Warsaw midday stays full 6500K across working core hours (09:00..=14:00 CET)
+        for hh in 9..=14 {
+            let utc_dt = Utc.with_ymd_and_hms(2026, 12, 21, hh, 0, 0).unwrap() - Duration::hours(1);
+            let elev =
+                crate::solar::calculate_solar_position(utc_dt, 52.2297, 21.0122).elevation_deg;
+            let k = compute_circadian_kelvin(elev, local(hh, 0), false, &cfg);
+            assert_eq!(k, 6500, "December {hh:02}:00 CET (elev {elev:.1}) got {k}K");
+        }
+    }
+
+    #[test]
+    fn light_room_warm_and_neutral_scenarios_work_end_to_end() {
+        let mut engine = DecisionEngine::new();
+        let cfg = Config::default();
+
+        // Toggle uses Warm by default, remembers last selected active preset (Neutral)
+        assert_eq!(
+            engine.toggle_light_room(cfg.room_light.default_preset),
+            RoomLightMode::Warm
+        );
+        let warm_eve = engine.evaluate(
+            &EvalInput {
+                utc_now: utc(18, 0),
+                local_time: local(19, 0),
+                solar_elevation_deg: -12.0,
+                estimated_lux: 0.0,
+                auto_pause: AutoPauseKind::None,
+            },
+            &cfg,
+        );
+        assert_eq!(warm_eve.room_light_mode, RoomLightMode::Warm);
+        assert_eq!(warm_eve.theme, Theme::Dark); // warm_theme = keep_auto
+        assert_eq!(warm_eve.target_kelvin, 3800);
+        assert!((warm_eve.brightness_factor - 0.50).abs() < 1e-6);
+
+        // Warm deep night settles to GDI-safe 3300K and 0.42 factor
+        let warm_night = engine.evaluate(
+            &EvalInput {
+                utc_now: utc(23, 0),
+                local_time: local(23, 45),
+                solar_elevation_deg: -25.0,
+                estimated_lux: 0.0,
+                auto_pause: AutoPauseKind::None,
+            },
+            &cfg,
+        );
+        assert_eq!(warm_night.target_kelvin, 3300);
+        assert!((warm_night.brightness_factor - 0.42).abs() < 1e-6);
+
+        // Calibrated monitor [5, 25] scales Warm evening & night proportionally
+        let ov = MonitorDdcOverride {
+            id: "GSM7707".to_string(),
+            friendly_name: "LG".to_string(),
+            enabled: true,
+            min_brightness: 5,
+            max_brightness: 25,
+            offset: 0,
+        };
+        assert_eq!(
+            compute_monitor_brightness(warm_eve.global_brightness_pct, 0.50, Some(&ov)),
+            Some(15)
+        );
+        assert_eq!(
+            compute_monitor_brightness(warm_night.global_brightness_pct, 0.42, Some(&ov)),
+            Some(13)
+        );
+
+        // Switch to Neutral (3500-4500K chandelier): switches theme to Light (LightRoom) and raises K/DDC
+        engine.set_room_light_mode(RoomLightMode::Neutral);
+        let neutral_eve = engine.evaluate(
+            &EvalInput {
+                utc_now: utc(18, 5),
+                local_time: local(19, 5),
+                solar_elevation_deg: -12.0,
+                estimated_lux: 0.0,
+                auto_pause: AutoPauseKind::None,
+            },
+            &cfg,
+        );
+        assert_eq!(neutral_eve.theme, Theme::Light);
+        assert_eq!(neutral_eve.theme_reason, ThemeReason::LightRoom);
+        assert_eq!(neutral_eve.target_kelvin, 4800);
+        assert!((neutral_eve.brightness_factor - 0.65).abs() < 1e-6);
+
+        let neutral_night = engine.evaluate(
+            &EvalInput {
+                utc_now: utc(23, 5),
+                local_time: local(23, 50),
+                solar_elevation_deg: -25.0,
+                estimated_lux: 0.0,
+                auto_pause: AutoPauseKind::None,
+            },
+            &cfg,
+        );
+        assert_eq!(neutral_night.target_kelvin, 4200);
+        assert!((neutral_night.brightness_factor - 0.55).abs() < 1e-6);
+
+        // Gaming in Neutral Light Room boosts to 6000K and 0.85 factor
+        let neutral_game = engine.evaluate(
+            &EvalInput {
+                utc_now: utc(23, 10),
+                local_time: local(23, 55),
+                solar_elevation_deg: -25.0,
+                estimated_lux: 0.0,
+                auto_pause: AutoPauseKind::GameOrFullscreen,
+            },
+            &cfg,
+        );
+        assert_eq!(neutral_game.target_kelvin, 6000);
+        assert!((neutral_game.brightness_factor - 0.85).abs() < 1e-6);
+
+        // Manual ForceDark overrides Neutral Light Room theme policy
+        engine.set_theme_override(ThemeMode::ForceDark);
+        let forced = engine.evaluate(
+            &EvalInput {
+                utc_now: utc(23, 12),
+                local_time: local(23, 57),
+                solar_elevation_deg: -25.0,
+                estimated_lux: 0.0,
+                auto_pause: AutoPauseKind::None,
+            },
+            &cfg,
+        );
+        assert_eq!(forced.theme, Theme::Dark);
+        assert_eq!(forced.theme_reason, ThemeReason::ForcedDark);
+        engine.set_theme_override(ThemeMode::Auto);
+
+        // Toggle off -> Dark Room, toggle back on -> remembers Neutral
+        assert_eq!(
+            engine.toggle_light_room(cfg.room_light.default_preset),
+            RoomLightMode::Off
+        );
+        assert_eq!(
+            engine.toggle_light_room(cfg.room_light.default_preset),
+            RoomLightMode::Neutral
+        );
+
+        // Dawn crossing (<= 0 -> > 0) auto-resets Light Room back to Off;
+        // Schmitt hysteresis holds Dark until elevation > 2.0 deg and lux > light_threshold_lux.
+        let dawn_reset = engine.evaluate(
+            &EvalInput {
+                utc_now: utc(5, 0),
+                local_time: local(7, 0),
+                solar_elevation_deg: 1.5,
+                estimated_lux: 12_000.0,
+                auto_pause: AutoPauseKind::None,
+            },
+            &cfg,
+        );
+        assert_eq!(dawn_reset.room_light_mode, RoomLightMode::Off);
+        assert_eq!(dawn_reset.theme, Theme::Dark);
+
+        let dawn = engine.evaluate(
+            &EvalInput {
+                utc_now: utc(5, 15),
+                local_time: local(7, 15),
+                solar_elevation_deg: 3.0,
+                estimated_lux: 12_000.0,
+                auto_pause: AutoPauseKind::None,
+            },
+            &cfg,
+        );
+        assert_eq!(dawn.room_light_mode, RoomLightMode::Off);
+        assert_eq!(dawn.theme, Theme::Light);
+        assert_eq!(dawn.theme_reason, ThemeReason::Daylight);
+
+        // Sunny day priority: even if Warm Room is manually turned on at noon, 6500K & sunny lux win
+        engine.set_room_light_mode(RoomLightMode::Warm);
+        let sunny = engine.evaluate(
+            &EvalInput {
+                utc_now: utc(12, 0),
+                local_time: local(13, 0),
+                solar_elevation_deg: 45.0,
+                estimated_lux: 40_000.0,
+                auto_pause: AutoPauseKind::None,
+            },
+            &cfg,
+        );
+        assert_eq!(sunny.target_kelvin, 6500);
+        assert_eq!(sunny.global_brightness_pct, 85);
+
+        // Dark overcast day with Warm chandelier harmonizes to warm_overcast_kelvin (4600K)
+        let _ = engine.evaluate(
+            &EvalInput {
+                utc_now: utc(12, 5),
+                local_time: local(13, 5),
+                solar_elevation_deg: 15.0,
+                estimated_lux: 1_500.0,
+                auto_pause: AutoPauseKind::None,
+            },
+            &cfg,
+        );
+        let overcast_warm = engine.evaluate(
+            &EvalInput {
+                utc_now: utc(12, 20),
+                local_time: local(13, 20),
+                solar_elevation_deg: 15.0,
+                estimated_lux: 1_500.0,
+                auto_pause: AutoPauseKind::None,
+            },
+            &cfg,
+        );
+        assert_eq!(overcast_warm.theme_reason, ThemeReason::OvercastDark);
+        assert_eq!(overcast_warm.target_kelvin, 4600);
+        assert!((overcast_warm.brightness_factor - 0.50).abs() < 1e-6);
     }
 }

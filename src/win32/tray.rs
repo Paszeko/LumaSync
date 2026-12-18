@@ -15,7 +15,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     TrackPopupMenuEx, WM_NULL,
 };
 
-use crate::config::ThemeMode;
+use crate::config::{RoomLightMode, ThemeMode};
 use crate::engine::{BlueLightMode, DdcMode, EngineDecision, Theme};
 
 use super::WM_APP_TRAY;
@@ -33,11 +33,18 @@ pub const CMD_BLUE_ACTIVE: u32 = 1010;
 pub const CMD_BLUE_PAUSE_1H: u32 = 1011;
 pub const CMD_BLUE_PAUSE_DAWN: u32 = 1012;
 pub const CMD_BLUE_DISABLED: u32 = 1013;
+pub const CMD_BLUE_UNLOCK_GDI: u32 = 1014;
 
 pub const CMD_DDC_AUTO: u32 = 1020;
 pub const CMD_DDC_PAUSE_1H: u32 = 1021;
 pub const CMD_DDC_DISABLED: u32 = 1022;
 pub const CMD_DDC_CALIBRATE_CURRENT: u32 = 1023;
+
+pub const CMD_ROOM_TOGGLE: u32 = 1040;
+pub const CMD_ROOM_OFF: u32 = 1041;
+pub const CMD_ROOM_WARM: u32 = 1042;
+pub const CMD_ROOM_NEUTRAL: u32 = 1043;
+pub const CMD_ROOM_AUTO_RESET: u32 = 1044;
 
 pub const CMD_REFRESH_ALL: u32 = 1030;
 pub const CMD_OPEN_CONFIG: u32 = 1031;
@@ -145,6 +152,7 @@ impl Drop for MenuGuard {
 pub fn format_tray_tooltip(
     decision: &EngineDecision,
     ddc_statuses: &[(String, DisplayDdcSnapshot)],
+    gdi_clamped_kelvin: Option<u32>,
 ) -> String {
     let theme_str = match decision.theme {
         Theme::Light => "Light",
@@ -152,8 +160,14 @@ pub fn format_tray_tooltip(
     };
     let kelvin_str = if decision.blue_light_paused {
         format!("{}K (Paused)", decision.target_kelvin)
+    } else if let Some(cap_k) = gdi_clamped_kelvin {
+        format!("{}K(cap {}K)", decision.target_kelvin, cap_k)
     } else {
         format!("{}K", decision.target_kelvin)
+    };
+    let room_str = match decision.room_light_mode.tooltip_tag() {
+        Some(tag) => format!(" | [{tag}]"),
+        None => String::new(),
     };
 
     let total = ddc_statuses.len();
@@ -178,7 +192,7 @@ pub fn format_tray_tooltip(
     };
 
     let full = format!(
-        "LumaSync: {theme_str} ({}, ~{:.0} lx) | {kelvin_str} | {ddc_str}",
+        "LumaSync: {theme_str} ({}, ~{:.0} lx) | {kelvin_str}{room_str} | {ddc_str}",
         decision.theme_reason.label(),
         decision.estimated_lux.max(0.0)
     );
@@ -193,10 +207,15 @@ pub fn show_context_menu(
     location_label: &str,
     pause_reason: Option<&str>,
     theme_mode: ThemeMode,
+    room_mode: RoomLightMode,
+    toggle_preset: RoomLightMode,
+    room_auto_reset: bool,
     blue_mode: BlueLightMode,
     ddc_mode: DdcMode,
     ddc_statuses: &[(String, DisplayDdcSnapshot)],
     autostart_enabled: bool,
+    gdi_clamped_kelvin: Option<u32>,
+    gdi_extended_range: bool,
 ) -> Option<u32> {
     // SAFETY: Creates native Win32 popup menus.
     let root_raw = unsafe { CreatePopupMenu() };
@@ -209,13 +228,26 @@ pub fn show_context_menu(
         Theme::Light => "Light",
         Theme::Dark => "Dark",
     };
+    let kelvin_header = if !decision.blue_light_paused
+        && let Some(cap_k) = gdi_clamped_kelvin
+        && cap_k > decision.target_kelvin
+    {
+        format!("{}K (GDI cap {}K)", decision.target_kelvin, cap_k)
+    } else {
+        format!("{}K", decision.target_kelvin)
+    };
+    let room_header = match room_mode.tooltip_tag() {
+        Some(tag) => format!(" | {tag}"),
+        None => String::new(),
+    };
     let header = format!(
-        "{} ({}, ~{:.0} lx, sun {:.1}°) | {}K",
+        "{} ({}, ~{:.0} lx, sun {:.1}°) | {}{}",
         theme_label,
         decision.theme_reason.label(),
         decision.estimated_lux.max(0.0),
         decision.solar_elevation_deg,
-        decision.target_kelvin
+        kelvin_header,
+        room_header
     );
     append_grayed(root.0, &header);
     append_grayed(root.0, &format!("Location: {location_label}"));
@@ -234,6 +266,52 @@ pub fn show_context_menu(
     }
     if ddc_statuses.is_empty() {
         append_grayed(root.0, "Monitors: Detecting...");
+    }
+
+    append_separator(root.0);
+
+    // Quick 1-click Light Room Mode switch at the top of controls
+    let active_tag = if room_mode.is_lit() {
+        room_mode.short_label()
+    } else {
+        toggle_preset.short_label()
+    };
+    append_checked(
+        root.0,
+        CMD_ROOM_TOGGLE,
+        &format!("Light Room Mode ({active_tag})"),
+        room_mode.is_lit(),
+    );
+
+    // Room Lighting submenu
+    let room_menu_raw = unsafe { CreatePopupMenu() };
+    if !room_menu_raw.is_null() {
+        append_checked(
+            room_menu_raw,
+            CMD_ROOM_OFF,
+            "Dark Room (Auto / Lights Off)",
+            room_mode == RoomLightMode::Off,
+        );
+        append_checked(
+            room_menu_raw,
+            CMD_ROOM_WARM,
+            "Warm Light (2700–3000K)",
+            room_mode == RoomLightMode::Warm,
+        );
+        append_checked(
+            room_menu_raw,
+            CMD_ROOM_NEUTRAL,
+            "Neutral Light (3500–4500K)",
+            room_mode == RoomLightMode::Neutral,
+        );
+        append_separator(room_menu_raw);
+        append_checked(
+            room_menu_raw,
+            CMD_ROOM_AUTO_RESET,
+            "Auto-Reset at Dawn",
+            room_auto_reset,
+        );
+        append_submenu(root.0, room_menu_raw, "Room Lighting");
     }
 
     append_separator(root.0);
@@ -289,6 +367,14 @@ pub fn show_context_menu(
             "Disabled",
             matches!(blue_mode, BlueLightMode::Disabled),
         );
+        if !gdi_extended_range {
+            append_separator(blue_menu_raw);
+            append_item(
+                blue_menu_raw,
+                CMD_BLUE_UNLOCK_GDI,
+                "Unlock Full Warm Range (<3300K, Admin)...",
+            );
+        }
         append_submenu(root.0, blue_menu_raw, "Blue Light");
     }
 
@@ -500,9 +586,10 @@ mod tests {
 
     #[test]
     fn tray_tooltip_matches_telemetry_format_and_bounds() {
-        let decision = EngineDecision {
+        let mut decision = EngineDecision {
             theme: Theme::Dark,
             theme_reason: ThemeReason::OvercastDark,
+            room_light_mode: RoomLightMode::Off,
             target_kelvin: 5800,
             should_apply_kelvin: false,
             global_brightness_pct: 45,
@@ -537,11 +624,18 @@ mod tests {
             ),
         ];
 
-        let tip = format_tray_tooltip(&decision, &ddc);
+        let tip = format_tray_tooltip(&decision, &ddc, None);
         assert_eq!(
             tip,
             "LumaSync: Dark (Overcast, ~2400 lx) | 5800K | DDC: 2/2 (45%)"
         );
         assert!(tip.encode_utf16().count() <= 127);
+
+        decision.room_light_mode = RoomLightMode::Warm;
+        decision.target_kelvin = 2700;
+        let tip_room = format_tray_tooltip(&decision, &ddc, Some(3300));
+        assert!(tip_room.contains("[Warm Room]"));
+        assert!(tip_room.contains("2700K(cap 3300K)"));
+        assert!(tip_room.encode_utf16().count() <= 127);
     }
 }

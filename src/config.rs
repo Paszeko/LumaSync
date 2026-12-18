@@ -40,12 +40,31 @@ enabled = true
 day_kelvin = 6500
 overcast_day_kelvin = 5800             # Mild warming during weather-triggered Dark Mode
 twilight_kelvin = 3600                 # Civil twilight (-6 deg solar elevation)
-presleep_kelvin = 2700                 # Target at sleep_time (DLMO ramp starts 2.5h prior)
-night_kelvin = 2100                    # Deep night (1900-2300K)
+presleep_kelvin = 2700                 # Target at sleep_time (DLMO ramp starts 3h prior)
+night_kelvin = 2100                    # Deep night (1900-2300K; GDI cap 3300K unless unlocked)
 sleep_time = "23:00"                   # Local HH:MM
 wake_time = "07:00"                    # Local HH:MM
+dlmo_lead_minutes = 180                # 3h pre-sleep DLMO ramp (Brown et al. 2022 / CIE TN 015)
+golden_hour_elevation_deg = 6.0        # Solar elevation where sunset warming begins
 ramp_duration_ms = 3000                # Smooth transition duration on startup/toggle/resume
 min_kelvin_delta = 30                  # Throttle gamma LUT updates during tracking
+
+[room_light]
+mode = "off"                           # off | warm | neutral (evening/night room ceiling light)
+default_preset = "warm"                # Preset used by 1-click Light Room toggle (warm | neutral)
+auto_reset_at_dawn = true              # Automatically reset to off after sunrise
+warm_evening_kelvin = 3800             # Warm chandelier (2700-3000K): evening target
+warm_night_kelvin = 3300               # Warm chandelier: pre-sleep/night (100% GDI-safe)
+warm_overcast_kelvin = 4600            # Warm chandelier during dark overcast daytime
+warm_brightness_factor = 0.50          # Evening DDC floor (compensates LUT transmittance loss)
+warm_night_brightness_factor = 0.42    # Pre-sleep/night DDC floor under warm chandelier
+warm_theme = "keep_auto"               # keep_auto | force_dark | force_light
+neutral_evening_kelvin = 4800          # Neutral chandelier (3500-4500K): evening target
+neutral_night_kelvin = 4200            # Neutral chandelier: pre-sleep/night
+neutral_overcast_kelvin = 5400         # Neutral chandelier during dark overcast daytime
+neutral_brightness_factor = 0.65       # Evening DDC floor under neutral chandelier
+neutral_night_brightness_factor = 0.55 # Pre-sleep/night DDC floor under neutral chandelier
+neutral_theme = "force_light"          # keep_auto | force_dark | force_light
 
 [pause]
 pause_on_fullscreen = true             # Pause filter on fullscreen/D3D/borderless apps
@@ -82,6 +101,7 @@ pub struct Config {
     pub weather: WeatherConfig,
     pub theme: ThemeConfig,
     pub circadian: CircadianConfig,
+    pub room_light: RoomLightConfig,
     pub pause: PauseConfig,
     pub ddc: DdcConfig,
 }
@@ -142,8 +162,71 @@ pub struct CircadianConfig {
     pub night_kelvin: u32,
     pub sleep_time: String,
     pub wake_time: String,
+    pub dlmo_lead_minutes: u32,
+    pub golden_hour_elevation_deg: f64,
     pub ramp_duration_ms: u32,
     pub min_kelvin_delta: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoomLightMode {
+    #[default]
+    Off,
+    Warm,
+    Neutral,
+}
+
+impl RoomLightMode {
+    pub fn is_lit(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Off => "Dark Room",
+            Self::Warm => "Warm",
+            Self::Neutral => "Neutral",
+        }
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn tooltip_tag(self) -> Option<&'static str> {
+        match self {
+            Self::Off => None,
+            Self::Warm => Some("Warm Room"),
+            Self::Neutral => Some("Neutral Room"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoomThemePolicy {
+    #[default]
+    KeepAuto,
+    ForceDark,
+    ForceLight,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RoomLightConfig {
+    pub mode: RoomLightMode,
+    pub default_preset: RoomLightMode,
+    pub auto_reset_at_dawn: bool,
+    pub warm_evening_kelvin: u32,
+    pub warm_night_kelvin: u32,
+    pub warm_overcast_kelvin: u32,
+    pub warm_brightness_factor: f64,
+    pub warm_night_brightness_factor: f64,
+    pub warm_theme: RoomThemePolicy,
+    pub neutral_evening_kelvin: u32,
+    pub neutral_night_kelvin: u32,
+    pub neutral_overcast_kelvin: u32,
+    pub neutral_brightness_factor: f64,
+    pub neutral_night_brightness_factor: f64,
+    pub neutral_theme: RoomThemePolicy,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -240,8 +323,32 @@ impl Default for CircadianConfig {
             night_kelvin: 2100,
             sleep_time: "23:00".to_string(),
             wake_time: "07:00".to_string(),
+            dlmo_lead_minutes: 180,
+            golden_hour_elevation_deg: 6.0,
             ramp_duration_ms: 3000,
             min_kelvin_delta: 30,
+        }
+    }
+}
+
+impl Default for RoomLightConfig {
+    fn default() -> Self {
+        Self {
+            mode: RoomLightMode::Off,
+            default_preset: RoomLightMode::Warm,
+            auto_reset_at_dawn: true,
+            warm_evening_kelvin: 3800,
+            warm_night_kelvin: 3300,
+            warm_overcast_kelvin: 4600,
+            warm_brightness_factor: 0.50,
+            warm_night_brightness_factor: 0.42,
+            warm_theme: RoomThemePolicy::KeepAuto,
+            neutral_evening_kelvin: 4800,
+            neutral_night_kelvin: 4200,
+            neutral_overcast_kelvin: 5400,
+            neutral_brightness_factor: 0.65,
+            neutral_night_brightness_factor: 0.55,
+            neutral_theme: RoomThemePolicy::ForceLight,
         }
     }
 }
@@ -349,8 +456,66 @@ impl Config {
             .circadian
             .night_kelvin
             .clamp(1800, self.circadian.presleep_kelvin);
+        self.circadian.dlmo_lead_minutes = self.circadian.dlmo_lead_minutes.clamp(30, 360);
+        if !self.circadian.golden_hour_elevation_deg.is_finite() {
+            self.circadian.golden_hour_elevation_deg = 6.0;
+        } else {
+            self.circadian.golden_hour_elevation_deg =
+                self.circadian.golden_hour_elevation_deg.clamp(2.0, 15.0);
+        }
         self.circadian.ramp_duration_ms = self.circadian.ramp_duration_ms.clamp(200, 15_000);
         self.circadian.min_kelvin_delta = self.circadian.min_kelvin_delta.clamp(5, 500);
+
+        if self.room_light.default_preset == RoomLightMode::Off {
+            self.room_light.default_preset = RoomLightMode::Warm;
+        }
+        self.room_light.warm_evening_kelvin = self.room_light.warm_evening_kelvin.clamp(2500, 6000);
+        self.room_light.warm_night_kelvin = self
+            .room_light
+            .warm_night_kelvin
+            .clamp(2500, self.room_light.warm_evening_kelvin);
+        self.room_light.warm_overcast_kelvin = self
+            .room_light
+            .warm_overcast_kelvin
+            .clamp(self.room_light.warm_evening_kelvin, 6500);
+        if !self.room_light.warm_brightness_factor.is_finite() {
+            self.room_light.warm_brightness_factor = 0.50;
+        } else {
+            self.room_light.warm_brightness_factor =
+                self.room_light.warm_brightness_factor.clamp(0.15, 1.0);
+        }
+        if !self.room_light.warm_night_brightness_factor.is_finite() {
+            self.room_light.warm_night_brightness_factor = 0.42;
+        } else {
+            self.room_light.warm_night_brightness_factor = self
+                .room_light
+                .warm_night_brightness_factor
+                .clamp(0.15, self.room_light.warm_brightness_factor);
+        }
+        self.room_light.neutral_evening_kelvin =
+            self.room_light.neutral_evening_kelvin.clamp(3300, 6500);
+        self.room_light.neutral_night_kelvin = self
+            .room_light
+            .neutral_night_kelvin
+            .clamp(3300, self.room_light.neutral_evening_kelvin);
+        self.room_light.neutral_overcast_kelvin = self
+            .room_light
+            .neutral_overcast_kelvin
+            .clamp(self.room_light.neutral_evening_kelvin, 6500);
+        if !self.room_light.neutral_brightness_factor.is_finite() {
+            self.room_light.neutral_brightness_factor = 0.65;
+        } else {
+            self.room_light.neutral_brightness_factor =
+                self.room_light.neutral_brightness_factor.clamp(0.20, 1.0);
+        }
+        if !self.room_light.neutral_night_brightness_factor.is_finite() {
+            self.room_light.neutral_night_brightness_factor = 0.55;
+        } else {
+            self.room_light.neutral_night_brightness_factor = self
+                .room_light
+                .neutral_night_brightness_factor
+                .clamp(0.20, self.room_light.neutral_brightness_factor);
+        }
 
         self.pause.game_kelvin = self.pause.game_kelvin.clamp(3500, 6500);
         if !self.pause.game_brightness_factor.is_finite() {
@@ -622,6 +787,55 @@ mod tests {
         assert_eq!(
             cfg.sleep_naive_time(),
             NaiveTime::from_hms_opt(23, 0, 0).unwrap()
+        );
+    }
+
+    #[test]
+    fn legacy_config_without_room_light_loads_defaults_and_sanitizes() {
+        let legacy = r#"
+            [circadian]
+            presleep_kelvin = 2700
+            night_kelvin = 2100
+            sleep_time = "23:30"
+        "#;
+        let mut cfg: Config = toml::from_str(legacy).unwrap();
+        cfg.sanitize();
+        assert_eq!(cfg.circadian.dlmo_lead_minutes, 180);
+        assert_eq!(cfg.circadian.golden_hour_elevation_deg, 6.0);
+        assert_eq!(cfg.room_light, RoomLightConfig::default());
+
+        let broken_room = r#"
+            [circadian]
+            dlmo_lead_minutes = 5
+            golden_hour_elevation_deg = 45.0
+
+            [room_light]
+            default_preset = "off"
+            warm_evening_kelvin = 3000
+            warm_night_kelvin = 3500
+            warm_overcast_kelvin = 2800
+            warm_brightness_factor = 0.05
+            warm_night_brightness_factor = 0.90
+            neutral_evening_kelvin = 2000
+            neutral_night_kelvin = 5000
+            neutral_brightness_factor = 0.10
+            neutral_night_brightness_factor = 0.80
+        "#;
+        let mut cfg2: Config = toml::from_str(broken_room).unwrap();
+        cfg2.sanitize();
+        assert_eq!(cfg2.circadian.dlmo_lead_minutes, 30);
+        assert_eq!(cfg2.circadian.golden_hour_elevation_deg, 15.0);
+        assert_eq!(cfg2.room_light.default_preset, RoomLightMode::Warm);
+        assert!(cfg2.room_light.warm_night_kelvin <= cfg2.room_light.warm_evening_kelvin);
+        assert!(cfg2.room_light.warm_overcast_kelvin >= cfg2.room_light.warm_evening_kelvin);
+        assert!(
+            cfg2.room_light.warm_night_brightness_factor <= cfg2.room_light.warm_brightness_factor
+        );
+        assert_eq!(cfg2.room_light.neutral_evening_kelvin, 3300);
+        assert!(cfg2.room_light.neutral_night_kelvin <= cfg2.room_light.neutral_evening_kelvin);
+        assert!(
+            cfg2.room_light.neutral_night_brightness_factor
+                <= cfg2.room_light.neutral_brightness_factor
         );
     }
 }

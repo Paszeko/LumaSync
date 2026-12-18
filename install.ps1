@@ -68,3 +68,7 @@ Write-Host "  Binary:    $exePath"
 Write-Host "  Config:    $env:APPDATA\LumaSync\config.toml"
 Write-Host "  Logs:      $env:LOCALAPPDATA\LumaSync\lumasync.log"
 Write-Host "  Autostart: Enabled (HKCU Run)"
+Write-Host ""
+Write-Host "Tips:" -ForegroundColor Cyan
+Write-Host "  - Click the tray icon -> Light Room Mode when working under a ceiling lamp (Warm / Neutral)."
+Write-Host "  - For deep night (<3300K) on stock Windows, use Tray -> Blue Light -> Unlock Full Warm Range (Admin)..."

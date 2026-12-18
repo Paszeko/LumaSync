@@ -39,14 +39,14 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     PostQuitMessage, RegisterClassExW, RegisterDeviceNotificationW, RegisterWindowMessageW,
     SetTimer, SetWindowLongPtrW, TranslateMessage, UnregisterDeviceNotification,
     WINEVENT_OUTOFCONTEXT, WM_APP, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_DEVICECHANGE,
-    WM_DISPLAYCHANGE, WM_ENDSESSION, WM_LBUTTONDBLCLK, WM_POWERBROADCAST, WM_QUERYENDSESSION,
+    WM_DISPLAYCHANGE, WM_ENDSESSION, WM_LBUTTONUP, WM_POWERBROADCAST, WM_QUERYENDSESSION,
     WM_RBUTTONUP, WM_TIMER, WM_WTSSESSION_CHANGE, WNDCLASSEXW, WS_CAPTION, WS_OVERLAPPED,
     WS_THICKFRAME, WTS_SESSION_UNLOCK,
 };
 use windows_sys::core::GUID;
 
 use crate::config::{
-    Config, MonitorDdcOverride, ThemeMode, default_cache_dir, default_config_path,
+    Config, MonitorDdcOverride, RoomLightMode, ThemeMode, default_cache_dir, default_config_path,
     load_or_create_at, save_config_at,
 };
 use crate::engine::{AutoPauseKind, BlueLightMode, DdcMode, DecisionEngine, EvalInput};
@@ -60,14 +60,18 @@ use crate::weather::{CachedWeatherProvider, WeatherProvider, WeatherSample, esti
 use super::autostart;
 use super::ddc::{DdcCommand, DdcWorkerHandle, Win32DdcBackend, WorkerOptions};
 use super::display_topology::{DisplayInfo, enumerate_displays};
-use super::gamma::{RampState, apply_kelvin_to_displays, restore_all_original_ramps};
+use super::gamma::{
+    GammaApplyReport, RampState, apply_kelvin_to_displays, is_extended_gamma_range_enabled,
+    launch_unlock_gdi_gamma_uac, restore_all_original_ramps, restore_original_for_display,
+};
 use super::theme::apply_windows_theme;
 use super::tray::{
-    CMD_BLUE_ACTIVE, CMD_BLUE_DISABLED, CMD_BLUE_PAUSE_1H, CMD_BLUE_PAUSE_DAWN, CMD_DDC_AUTO,
-    CMD_DDC_CALIBRATE_CURRENT, CMD_DDC_DISABLED, CMD_DDC_PAUSE_1H, CMD_DETECT_LOCATION, CMD_EXIT,
-    CMD_OPEN_CONFIG, CMD_REFRESH_ALL, CMD_RELOAD_CONFIG, CMD_THEME_AUTO, CMD_THEME_DARK,
-    CMD_THEME_LIGHT, CMD_TOGGLE_AUTOSTART, TrayHandle, format_tray_tooltip, open_file_in_shell,
-    show_context_menu,
+    CMD_BLUE_ACTIVE, CMD_BLUE_DISABLED, CMD_BLUE_PAUSE_1H, CMD_BLUE_PAUSE_DAWN,
+    CMD_BLUE_UNLOCK_GDI, CMD_DDC_AUTO, CMD_DDC_CALIBRATE_CURRENT, CMD_DDC_DISABLED,
+    CMD_DDC_PAUSE_1H, CMD_DETECT_LOCATION, CMD_EXIT, CMD_OPEN_CONFIG, CMD_REFRESH_ALL,
+    CMD_RELOAD_CONFIG, CMD_ROOM_AUTO_RESET, CMD_ROOM_NEUTRAL, CMD_ROOM_OFF, CMD_ROOM_TOGGLE,
+    CMD_ROOM_WARM, CMD_THEME_AUTO, CMD_THEME_DARK, CMD_THEME_LIGHT, CMD_TOGGLE_AUTOSTART,
+    TrayHandle, format_tray_tooltip, open_file_in_shell, show_context_menu,
 };
 use super::{
     WM_APP_DDC_CALIBRATED, WM_APP_DDC_STATUS, WM_APP_LOCATION_READY, WM_APP_TRAY,
@@ -231,6 +235,12 @@ impl WeatherWorkerHandle {
         self.latest_sample.lock().ok().and_then(|g| g.clone())
     }
 
+    fn seed_sample(&self, sample: Option<WeatherSample>) {
+        if let Ok(mut guard) = self.latest_sample.lock() {
+            *guard = sample;
+        }
+    }
+
     fn shutdown(&mut self) {
         let _ = self.tx.send(WeatherCommand::Shutdown);
         if let Some(h) = self.join.take() {
@@ -268,10 +278,6 @@ pub enum AutoPauseReason {
 }
 
 impl AutoPauseReason {
-    pub fn is_paused(&self) -> bool {
-        !matches!(self, Self::None)
-    }
-
     pub fn kind(&self) -> AutoPauseKind {
         match self {
             Self::None => AutoPauseKind::None,
@@ -492,6 +498,7 @@ struct AppController {
     ramp: RampState,
     displays: Vec<DisplayInfo>,
     known_display_ids: HashSet<String>,
+    prev_hdr_devices: HashSet<String>,
     tray: TrayHandle,
     ddc_worker: DdcWorkerHandle,
     weather_worker: WeatherWorkerHandle,
@@ -499,6 +506,7 @@ struct AppController {
     last_weather_wall: Instant,
     last_pause_reason: AutoPauseReason,
     last_theme: Option<crate::engine::Theme>,
+    last_gamma_report: GammaApplyReport,
     last_tooltip: String,
     verify_rounds_left: u8,
     dev_notify: HDEVNOTIFY,
@@ -513,6 +521,11 @@ impl AppController {
         let displays = enumerate_displays();
         let known_display_ids: HashSet<String> =
             displays.iter().map(|d| d.stable_id.clone()).collect();
+        let prev_hdr_devices: HashSet<String> = displays
+            .iter()
+            .filter(|d| d.is_hdr)
+            .map(|d| d.gdi_device_name.clone())
+            .collect();
 
         let hwnd_raw_status = hwnd as isize;
         let hwnd_raw_cal = hwnd as isize;
@@ -542,15 +555,35 @@ impl AppController {
         let weather_worker = WeatherWorkerHandle::spawn(cfg.clone(), hwnd as isize)
             .map_err(|e| format!("Failed to spawn WeatherWorker: {e}"))?;
 
+        // Prime cached weather sample synchronously from disk (<1 ms, zero network I/O)
+        // so overcast startups do not briefly flash Light Mode.
+        if cfg.weather.enabled {
+            let sync_provider = CachedWeatherProvider::with_default_cache(WinHttpClient);
+            let cached = sync_provider.load_cached_sample_sync(
+                cfg.location.latitude,
+                cfg.location.longitude,
+                Utc::now(),
+                &cfg,
+            );
+            if cached.is_some() {
+                weather_worker.seed_sample(cached);
+            }
+        }
+
+        let mut engine = DecisionEngine::new();
+        engine.last_active_room_preset = cfg.room_light.default_preset;
+        engine.set_room_light_mode(cfg.room_light.mode);
+
         let tray = TrayHandle::new(hwnd);
 
         let mut app = Self {
             hwnd,
             cfg,
-            engine: DecisionEngine::new(),
+            engine,
             ramp: RampState::default(),
             displays,
             known_display_ids,
+            prev_hdr_devices,
             tray,
             ddc_worker,
             weather_worker,
@@ -558,6 +591,7 @@ impl AppController {
             last_weather_wall: Instant::now(),
             last_pause_reason: AutoPauseReason::None,
             last_theme: None,
+            last_gamma_report: GammaApplyReport::default(),
             last_tooltip: String::new(),
             verify_rounds_left: 0,
             dev_notify: std::ptr::null_mut(),
@@ -710,7 +744,8 @@ impl AppController {
                         SetTimer(self.hwnd, TIMER_GAMMA_RAMP_ID, GAMMA_RAMP_STEP_MS, None);
                     }
                 } else {
-                    apply_kelvin_to_displays(&self.displays, decision.target_kelvin);
+                    self.last_gamma_report =
+                        apply_kelvin_to_displays(&self.displays, decision.target_kelvin);
                 }
             } else {
                 if self.ramp.active {
@@ -722,18 +757,48 @@ impl AppController {
                 self.ramp.current_kelvin = decision.target_kelvin;
                 self.ramp.target_kelvin = decision.target_kelvin;
                 self.ramp.active = false;
-                apply_kelvin_to_displays(&self.displays, decision.target_kelvin);
+                self.last_gamma_report =
+                    apply_kelvin_to_displays(&self.displays, decision.target_kelvin);
             }
         }
 
         let statuses = self.ddc_worker.snapshot_statuses();
-        let tooltip = format_tray_tooltip(&decision, &statuses);
+        let tooltip = format_tray_tooltip(&decision, &statuses, self.gdi_clamped_kelvin());
         if tooltip != self.last_tooltip {
             self.tray.update_tooltip(&tooltip);
             self.last_tooltip = tooltip;
         }
 
         decision
+    }
+
+    fn gdi_clamped_kelvin(&self) -> Option<u32> {
+        (self.last_gamma_report.gdi_clamped
+            && self.last_gamma_report.applied_kelvin > self.ramp.target_kelvin)
+            .then_some(self.last_gamma_report.applied_kelvin)
+    }
+
+    fn apply_room_light_change(&mut self, mode: RoomLightMode, update_default_preset: bool) {
+        self.engine.set_room_light_mode(mode);
+        if update_default_preset && mode.is_lit() {
+            self.cfg.room_light.default_preset = mode;
+        }
+        let decision = self.evaluate_now(true);
+        let targets = self.collect_ddc_targets(
+            decision.global_brightness_pct,
+            decision.brightness_factor,
+            decision.ddc_active,
+            true,
+        );
+        if !targets.is_empty() {
+            self.ddc_worker.send(DdcCommand::SetTargets(targets));
+        }
+        log::info!(
+            "Room lighting mode -> {} (target {}K, DDC factor {:.2})",
+            mode.short_label(),
+            decision.target_kelvin,
+            decision.brightness_factor
+        );
     }
 
     fn dispatch_ddc_updates(&mut self, force_sync: bool) {
@@ -825,6 +890,18 @@ impl AppController {
             .cloned()
             .collect();
 
+        // Restore original LUTs for any monitor transitioning from SDR -> HDR so warm LUT never sticks.
+        let mut new_hdr_devices = HashSet::new();
+        for d in &new_displays {
+            if d.is_hdr {
+                if !self.prev_hdr_devices.contains(&d.gdi_device_name) {
+                    restore_original_for_display(&d.gdi_device_name);
+                }
+                new_hdr_devices.insert(d.gdi_device_name.clone());
+            }
+        }
+        self.prev_hdr_devices = new_hdr_devices;
+
         log::info!(
             "Display topology reconfigured: {} active displays ({} new)",
             new_displays.len(),
@@ -836,7 +913,7 @@ impl AppController {
 
         // Immediately sync non-HDR displays to active Kelvin LUT without overwriting stored originals.
         let decision = self.evaluate_now(false);
-        apply_kelvin_to_displays(&self.displays, self.ramp.current_kelvin);
+        self.last_gamma_report = apply_kelvin_to_displays(&self.displays, self.ramp.current_kelvin);
 
         // Immediately sync all monitors (including newly connected/woken ones) on DdcWorker.
         self.engine.clear_ddc_deadband_cache();
@@ -872,12 +949,13 @@ impl AppController {
         unsafe {
             KillTimer(self.hwnd, TIMER_FG_DEBOUNCE_ID);
         }
-        let was_paused = self.last_pause_reason.is_paused();
+        let was_kind = self.last_pause_reason.kind();
         let new_reason = check_auto_pause(&self.cfg);
+        let new_kind = new_reason.kind();
         let changed = new_reason != self.last_pause_reason;
         if changed {
             let decision = self.evaluate_now(false);
-            if was_paused != new_reason.is_paused() && decision.ddc_active {
+            if was_kind != new_kind && decision.ddc_active {
                 let targets = self.collect_ddc_targets(
                     decision.global_brightness_pct,
                     decision.brightness_factor,
@@ -889,17 +967,19 @@ impl AppController {
                 }
             }
         }
-        // Games frequently re-apply their own saved gamma ramp right after (re)gaining focus;
-        // verify a few times shortly after and restore ours if it was overwritten.
-        self.verify_rounds_left = GAMMA_VERIFY_ROUNDS;
-        // SAFETY: valid HWND and positive interval.
-        unsafe {
-            SetTimer(
-                self.hwnd,
-                TIMER_GAMMA_VERIFY_ID,
-                GAMMA_VERIFY_INTERVAL_MS,
-                None,
-            );
+        // Only run the short gamma drift check on pause transitions or while a game/fullscreen
+        // window is active (avoids polling GetDeviceGammaRamp on ordinary desktop alt-tabs).
+        if changed || new_kind == AutoPauseKind::GameOrFullscreen {
+            self.verify_rounds_left = GAMMA_VERIFY_ROUNDS;
+            // SAFETY: valid HWND and positive interval.
+            unsafe {
+                SetTimer(
+                    self.hwnd,
+                    TIMER_GAMMA_VERIFY_ID,
+                    GAMMA_VERIFY_INTERVAL_MS,
+                    None,
+                );
+            }
         }
     }
 
@@ -916,17 +996,37 @@ impl AppController {
 
     fn handle_gamma_ramp_tick(&mut self) {
         let (kelvin, done) = self.ramp.step(GAMMA_RAMP_STEP_MS);
-        apply_kelvin_to_displays(&self.displays, kelvin);
+        self.last_gamma_report = apply_kelvin_to_displays(&self.displays, kelvin);
         if done {
             // SAFETY: Kill high-frequency timer immediately once smooth ramp finishes.
             unsafe {
                 KillTimer(self.hwnd, TIMER_GAMMA_RAMP_ID);
             }
+            let _ = self.evaluate_now(false);
         }
     }
 
     fn handle_tray_command(&mut self, cmd: u32) {
         match cmd {
+            CMD_ROOM_TOGGLE => {
+                let next = self
+                    .engine
+                    .toggle_light_room(self.cfg.room_light.default_preset);
+                self.apply_room_light_change(next, false);
+            }
+            CMD_ROOM_OFF => self.apply_room_light_change(RoomLightMode::Off, false),
+            CMD_ROOM_WARM => self.apply_room_light_change(RoomLightMode::Warm, true),
+            CMD_ROOM_NEUTRAL => self.apply_room_light_change(RoomLightMode::Neutral, true),
+            CMD_ROOM_AUTO_RESET => {
+                self.cfg.room_light.auto_reset_at_dawn = !self.cfg.room_light.auto_reset_at_dawn;
+                if let Err(err) = save_config_at(&default_config_path(), &self.cfg) {
+                    log::warn!("Failed saving auto_reset_at_dawn setting: {err}");
+                }
+                log::info!(
+                    "Room light auto-reset at dawn -> {}",
+                    self.cfg.room_light.auto_reset_at_dawn
+                );
+            }
             CMD_THEME_AUTO => {
                 self.engine.set_theme_override(ThemeMode::Auto);
                 self.dispatch_ddc_updates(false);
@@ -957,6 +1057,15 @@ impl AppController {
             CMD_BLUE_DISABLED => {
                 self.engine.set_blue_light_mode(BlueLightMode::Disabled);
                 let _ = self.evaluate_now(true);
+            }
+            CMD_BLUE_UNLOCK_GDI => {
+                if launch_unlock_gdi_gamma_uac() {
+                    log::info!(
+                        "Launched UAC prompt to set GdiICMGammaRange=256; sign out and back in for full <3300K range"
+                    );
+                } else {
+                    log::warn!("GdiICMGammaRange UAC elevation was canceled or failed");
+                }
             }
             CMD_DDC_AUTO => {
                 self.engine.set_ddc_mode(DdcMode::Auto);
@@ -999,6 +1108,8 @@ impl AppController {
                     log::warn!("Config reload error: {msg}");
                 } else {
                     set_log_level(parse_log_level(&new_cfg.general.log_level));
+                    self.engine.last_active_room_preset = new_cfg.room_light.default_preset;
+                    self.engine.set_room_light_mode(new_cfg.room_light.mode);
                     self.cfg = new_cfg;
                     self.last_theme = None;
                     self.weather_worker.update_config(&self.cfg);
@@ -1259,22 +1370,32 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_APP_TRAY => {
             let ev = (lparam & 0xFFFF) as u32;
-            if ev == WM_RBUTTONUP || ev == WM_LBUTTONDBLCLK {
+            if ev == WM_RBUTTONUP || ev == WM_LBUTTONUP {
                 let decision = app.evaluate_now(false);
                 let statuses = app.ddc_worker.snapshot_statuses();
                 let theme_mode = app.engine.theme_override.unwrap_or(app.cfg.theme.mode);
                 let loc_label = app.location_label();
                 let pause_label = app.last_pause_reason.label();
+                let toggle_preset = if app.engine.last_active_room_preset.is_lit() {
+                    app.engine.last_active_room_preset
+                } else {
+                    app.cfg.room_light.default_preset
+                };
                 if let Some(cmd) = show_context_menu(
                     hwnd,
                     &decision,
                     &loc_label,
                     pause_label.as_deref(),
                     theme_mode,
+                    app.engine.room_light_mode,
+                    toggle_preset,
+                    app.cfg.room_light.auto_reset_at_dawn,
                     app.engine.blue_light_mode,
                     app.engine.ddc_mode,
                     &statuses,
                     autostart::is_enabled(),
+                    app.gdi_clamped_kelvin(),
+                    is_extended_gamma_range_enabled(),
                 ) {
                     app.handle_tray_command(cmd);
                 }
@@ -1309,8 +1430,11 @@ unsafe extern "system" fn wnd_proc(
                 log::info!("TaskbarCreated received; re-registering System Tray icon");
                 let decision = app.evaluate_now(false);
                 let statuses = app.ddc_worker.snapshot_statuses();
-                app.tray
-                    .readd_after_explorer_restart(&format_tray_tooltip(&decision, &statuses));
+                app.tray.readd_after_explorer_restart(&format_tray_tooltip(
+                    &decision,
+                    &statuses,
+                    app.gdi_clamped_kelvin(),
+                ));
                 0
             } else {
                 unsafe { DefWindowProcW(hwnd, other, wparam, lparam) }

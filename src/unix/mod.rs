@@ -112,12 +112,19 @@ pub fn run_daemon(mut cfg: Config) {
 
     let provider = CachedWeatherProvider::with_default_cache(PlatformHttpClient::default());
     let mut engine = DecisionEngine::new();
+    engine.last_active_room_preset = cfg.room_light.default_preset;
+    engine.set_room_light_mode(cfg.room_light.mode);
     let mut last_theme: Option<Theme> = None;
     let mut last_pause = AutoPauseKind::None;
     let mut last_weather_fetch = Instant::now()
         .checked_sub(Duration::from_secs(24 * 3600))
         .unwrap_or_else(Instant::now);
-    let mut cached_sample = None;
+    let mut cached_sample = provider.load_cached_sample_sync(
+        cfg.location.latitude,
+        cfg.location.longitude,
+        Utc::now(),
+        &cfg,
+    );
 
     #[cfg(target_os = "linux")]
     let platform = linux::LinuxPlatform::new();
@@ -125,9 +132,10 @@ pub fn run_daemon(mut cfg: Config) {
     let platform = macos::MacOsPlatform::new();
 
     log::info!(
-        "LumaSync daemon active ({:.4}, {:.4}); send SIGHUP to reload config",
+        "LumaSync daemon active ({:.4}, {:.4}, room={}); send SIGHUP to reload config",
         cfg.location.latitude,
-        cfg.location.longitude
+        cfg.location.longitude,
+        cfg.room_light.mode.short_label()
     );
 
     while !STOP_REQUESTED.load(Ordering::Relaxed) {
@@ -137,10 +145,15 @@ pub fn run_daemon(mut cfg: Config) {
                 log::warn!("Config reload error: {msg}");
             } else {
                 set_log_level(parse_log_level(&new_cfg.general.log_level));
+                engine.last_active_room_preset = new_cfg.room_light.default_preset;
+                engine.set_room_light_mode(new_cfg.room_light.mode);
                 cfg = new_cfg;
                 last_theme = None;
                 engine.clear_ddc_deadband_cache();
-                log::info!("Reloaded config.toml via SIGHUP");
+                log::info!(
+                    "Reloaded config.toml via SIGHUP (room={})",
+                    cfg.room_light.mode.short_label()
+                );
             }
         }
 
@@ -188,9 +201,10 @@ pub fn run_daemon(mut cfg: Config) {
             platform.apply_theme(decision.theme, &cfg.theme);
             last_theme = Some(decision.theme);
             log::info!(
-                "Theme -> {:?} ({}, ~{:.0} lx, sun {:.1}°)",
+                "Theme -> {:?} ({}, room={}, ~{:.0} lx, sun {:.1}°)",
                 decision.theme,
                 decision.theme_reason.label(),
+                decision.room_light_mode.short_label(),
                 decision.estimated_lux,
                 decision.solar_elevation_deg
             );

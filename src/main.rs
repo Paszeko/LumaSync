@@ -98,7 +98,8 @@ fn main() {
     }
 
     log::info!(
-        "Starting LumaSync at {:.4}, {:.4}",
+        "Starting LumaSync v{} at {:.4}, {:.4}",
+        env!("CARGO_PKG_VERSION"),
         cfg.location.latitude,
         cfg.location.longitude
     );

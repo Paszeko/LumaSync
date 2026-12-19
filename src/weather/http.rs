@@ -122,7 +122,7 @@ mod win_impl {
                 format!("{path_part}{extra_part}")
             };
 
-            let agent = to_wide_null("LumaSync/0.3");
+            let agent = to_wide_null("LumaSync/0.3.1");
             // SAFETY: Valid null-terminated user-agent string.
             let session_raw = unsafe {
                 WinHttpOpen(
@@ -300,7 +300,7 @@ mod unix_impl {
             let secs = timeout_ms.div_ceil(1000).clamp(2, 60).to_string();
 
             let curl_res = Command::new("curl")
-                .args(["-fsSL", "--max-time", &secs, "-A", "LumaSync/0.3", url])
+                .args(["-fsSL", "--max-time", &secs, "-A", "LumaSync/0.3.1", url])
                 .output();
 
             let output = match curl_res {

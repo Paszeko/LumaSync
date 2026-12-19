@@ -457,38 +457,67 @@ fn foreground_process_path_for(fg: HWND) -> Option<String> {
     }
 }
 
+/// Resolves auto-pause strictly from the active foreground window so session-wide
+/// `SHQueryUserNotificationState` (`QUNS_BUSY` / `QUNS_RUNNING_D3D_FULL_SCREEN`) never keeps
+/// normal desktop windows (Chrome, Teams, Explorer, IDEs) stuck in fullscreen pause when a game
+/// runs in the background or on another monitor.
+pub fn resolve_auto_pause(
+    path: Option<&str>,
+    is_borderless_fullscreen: bool,
+    quns_state: Option<i32>,
+    cfg: &Config,
+) -> AutoPauseReason {
+    let basename = path.map(exe_basename);
+
+    // 1. Color-critical excluded apps always take precedence (exact 6500K + frozen DDC).
+    if let Some(p) = path
+        && !cfg.pause.excluded_processes.is_empty()
+        && is_process_excluded(p, &cfg.pause.excluded_processes)
+    {
+        return AutoPauseReason::ExcludedProcess(exe_basename(p));
+    }
+
+    // 2. Game library paths take precedence over fullscreen labels to avoid log flapping.
+    if let Some(p) = path
+        && cfg.pause.pause_on_game_paths
+        && is_game_path(p, &cfg.pause.excluded_path_fragments)
+    {
+        return AutoPauseReason::GamePath(exe_basename(p));
+    }
+
+    // 3. Fullscreen pause requires the foreground window itself to cover its monitor
+    //    (QUNS_RUNNING_D3D_FULL_SCREEN / QUNS_BUSY alone is session-wide and causes false positives).
+    if cfg.pause.pause_on_fullscreen && is_borderless_fullscreen {
+        if quns_state == Some(QUNS_RUNNING_D3D_FULL_SCREEN) || quns_state == Some(QUNS_BUSY) {
+            return AutoPauseReason::D3dFullscreen(basename);
+        }
+        return AutoPauseReason::BorderlessFullscreen(
+            basename.unwrap_or_else(|| "Fullscreen App".to_string()),
+        );
+    }
+
+    AutoPauseReason::None
+}
+
 fn check_auto_pause(cfg: &Config) -> AutoPauseReason {
     // SAFETY: Queries current foreground window once.
     let fg = unsafe { GetForegroundWindow() };
     let path = foreground_process_path_for(fg);
-    let basename = path.as_deref().map(exe_basename);
-
-    if cfg.pause.pause_on_fullscreen {
+    let is_fullscreen = if cfg.pause.pause_on_fullscreen {
+        is_foreground_borderless_fullscreen(fg)
+    } else {
+        false
+    };
+    let quns_state = if is_fullscreen {
         let mut state: i32 = 0;
         // SAFETY: `state` is a valid QUERY_USER_NOTIFICATION_STATE out pointer.
         let hr = unsafe { SHQueryUserNotificationState(&mut state) };
-        if hr >= 0 && (state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_BUSY) {
-            return AutoPauseReason::D3dFullscreen(basename);
-        }
-        if is_foreground_borderless_fullscreen(fg) {
-            return AutoPauseReason::BorderlessFullscreen(
-                basename.unwrap_or_else(|| "Fullscreen App".to_string()),
-            );
-        }
-    }
+        (hr >= 0).then_some(state)
+    } else {
+        None
+    };
 
-    if let Some(ref p) = path {
-        if !cfg.pause.excluded_processes.is_empty()
-            && is_process_excluded(p, &cfg.pause.excluded_processes)
-        {
-            return AutoPauseReason::ExcludedProcess(exe_basename(p));
-        }
-        if cfg.pause.pause_on_game_paths && is_game_path(p, &cfg.pause.excluded_path_fragments) {
-            return AutoPauseReason::GamePath(exe_basename(p));
-        }
-    }
-
-    AutoPauseReason::None
+    resolve_auto_pause(path.as_deref(), is_fullscreen, quns_state, cfg)
 }
 
 struct AppController {
@@ -1623,5 +1652,68 @@ mod tests {
             r"C:\Program Files\Mozilla Firefox\firefox.exe",
             &frags
         ));
+    }
+
+    #[test]
+    fn resolve_auto_pause_prevents_false_quns_pauses_and_prioritizes_excluded() {
+        let cfg = Config::default();
+
+        // Non-fullscreen desktop apps must NOT trigger auto-pause even when QUNS_BUSY / D3D is set
+        // globally by a game running in the background or on another monitor.
+        assert_eq!(
+            resolve_auto_pause(
+                Some(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
+                false,
+                Some(QUNS_BUSY),
+                &cfg,
+            ),
+            AutoPauseReason::None
+        );
+        assert_eq!(
+            resolve_auto_pause(
+                Some(r"C:\Windows\explorer.exe"),
+                false,
+                Some(QUNS_RUNNING_D3D_FULL_SCREEN),
+                &cfg,
+            ),
+            AutoPauseReason::None
+        );
+
+        // Color-critical excluded app wins over fullscreen & QUNS_BUSY (exact 6500K + frozen DDC).
+        assert_eq!(
+            resolve_auto_pause(
+                Some(r"C:\Program Files\Adobe\Photoshop.exe"),
+                true,
+                Some(QUNS_BUSY),
+                &cfg,
+            ),
+            AutoPauseReason::ExcludedProcess("Photoshop.exe".to_string())
+        );
+
+        // Game inside a known library path stays consistently classified as GamePath (no log flap).
+        assert_eq!(
+            resolve_auto_pause(
+                Some(r"D:\Games\Vodka\vodka.exe"),
+                true,
+                Some(QUNS_RUNNING_D3D_FULL_SCREEN),
+                &cfg,
+            ),
+            AutoPauseReason::GamePath("vodka.exe".to_string())
+        );
+
+        // True fullscreen non-game app triggers D3dFullscreen / BorderlessFullscreen.
+        assert_eq!(
+            resolve_auto_pause(
+                Some(r"C:\Apps\Cinema.exe"),
+                true,
+                Some(QUNS_RUNNING_D3D_FULL_SCREEN),
+                &cfg,
+            ),
+            AutoPauseReason::D3dFullscreen(Some("Cinema.exe".to_string()))
+        );
+        assert_eq!(
+            resolve_auto_pause(Some(r"C:\Apps\Cinema.exe"), true, None, &cfg),
+            AutoPauseReason::BorderlessFullscreen("Cinema.exe".to_string())
+        );
     }
 }

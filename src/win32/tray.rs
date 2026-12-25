@@ -39,44 +39,70 @@ pub const CMD_DDC_AUTO: u32 = 1020;
 pub const CMD_DDC_PAUSE_1H: u32 = 1021;
 pub const CMD_DDC_DISABLED: u32 = 1022;
 pub const CMD_DDC_CALIBRATE_CURRENT: u32 = 1023;
+pub const CMD_DDC_CALIBRATE_NIGHT_MIN: u32 = 1024;
 
 pub const CMD_ROOM_TOGGLE: u32 = 1040;
 pub const CMD_ROOM_OFF: u32 = 1041;
 pub const CMD_ROOM_WARM: u32 = 1042;
 pub const CMD_ROOM_NEUTRAL: u32 = 1043;
 pub const CMD_ROOM_AUTO_RESET: u32 = 1044;
+pub const CMD_ROOM_SCHEDULE: u32 = 1045;
 
 pub const CMD_REFRESH_ALL: u32 = 1030;
 pub const CMD_OPEN_CONFIG: u32 = 1031;
 pub const CMD_RELOAD_CONFIG: u32 = 1032;
 pub const CMD_TOGGLE_AUTOSTART: u32 = 1033;
 pub const CMD_DETECT_LOCATION: u32 = 1034;
+pub const CMD_OPEN_LOG: u32 = 1035;
 pub const CMD_EXIT: u32 = 1099;
 
 /// Holds the active tray icon handles and cleans them up deterministically on `Drop`.
 pub struct TrayHandle {
     hwnd: HWND,
-    hicon: HICON,
+    hicon_default: HICON,
+    hicon_warm: HICON,
+    hicon_neutral: HICON,
+    active_room_mode: RoomLightMode,
     added: bool,
 }
 
 impl TrayHandle {
     pub fn new(hwnd: HWND) -> Self {
-        let hicon = create_sun_moon_icon();
+        let hicon_default = create_tray_icon(RoomLightMode::Off);
+        let hicon_warm = create_tray_icon(RoomLightMode::Warm);
+        let hicon_neutral = create_tray_icon(RoomLightMode::Neutral);
         let mut tray = Self {
             hwnd,
-            hicon,
+            hicon_default,
+            hicon_warm,
+            hicon_neutral,
+            active_room_mode: RoomLightMode::Off,
             added: false,
         };
         tray.add_or_update("LumaSync: Initializing...", false);
         tray
     }
 
-    pub fn update_tooltip(&mut self, tooltip: &str) {
+    fn icon_for(&self, mode: RoomLightMode) -> HICON {
+        let candidate = match mode {
+            RoomLightMode::Off => self.hicon_default,
+            RoomLightMode::Warm => self.hicon_warm,
+            RoomLightMode::Neutral => self.hicon_neutral,
+        };
+        if !candidate.is_null() {
+            candidate
+        } else {
+            self.hicon_default
+        }
+    }
+
+    pub fn update_tooltip_and_icon(&mut self, tooltip: &str, room_mode: RoomLightMode) {
+        self.active_room_mode = room_mode;
         self.add_or_update(tooltip, true);
     }
 
-    pub fn readd_after_explorer_restart(&mut self, tooltip: &str) {
+    pub fn readd_after_explorer_restart(&mut self, tooltip: &str, room_mode: RoomLightMode) {
+        self.active_room_mode = room_mode;
         self.added = false;
         self.add_or_update(tooltip, false);
     }
@@ -88,7 +114,7 @@ impl TrayHandle {
             uID: TRAY_ICON_ID,
             uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
             uCallbackMessage: WM_APP_TRAY,
-            hIcon: self.hicon,
+            hIcon: self.icon_for(self.active_room_mode),
             ..Default::default()
         };
         write_wide_fixed(&mut nid.szTip, tooltip);
@@ -125,12 +151,18 @@ impl TrayHandle {
 impl Drop for TrayHandle {
     fn drop(&mut self) {
         self.remove();
-        if !self.hicon.is_null() {
-            // SAFETY: `self.hicon` was created via `CreateIconIndirect`.
-            unsafe {
-                DestroyIcon(self.hicon);
+        for icon in [
+            &mut self.hicon_default,
+            &mut self.hicon_warm,
+            &mut self.hicon_neutral,
+        ] {
+            if !icon.is_null() {
+                // SAFETY: Each icon was created via `CreateIconIndirect`.
+                unsafe {
+                    DestroyIcon(*icon);
+                }
+                *icon = std::ptr::null_mut();
             }
-            self.hicon = std::ptr::null_mut();
         }
     }
 }
@@ -199,24 +231,28 @@ pub fn format_tray_tooltip(
     full.chars().take(127).collect()
 }
 
+/// Snapshot of runtime state displayed in the tray context menu.
+pub struct TrayMenuState<'a> {
+    pub decision: &'a EngineDecision,
+    pub location_label: &'a str,
+    pub pause_reason: Option<&'a str>,
+    pub theme_mode: ThemeMode,
+    pub room_mode: RoomLightMode,
+    pub toggle_preset: RoomLightMode,
+    pub room_auto_reset: bool,
+    pub room_schedule_enabled: bool,
+    pub room_schedule_label: &'a str,
+    pub room_hotkey_label: Option<&'a str>,
+    pub blue_mode: BlueLightMode,
+    pub ddc_mode: DdcMode,
+    pub ddc_statuses: &'a [(String, DisplayDdcSnapshot)],
+    pub autostart_enabled: bool,
+    pub gdi_clamped_kelvin: Option<u32>,
+    pub gdi_extended_range: bool,
+}
+
 /// Displays the tray context menu at the cursor position and returns the selected command ID.
-#[allow(clippy::too_many_arguments)]
-pub fn show_context_menu(
-    hwnd: HWND,
-    decision: &EngineDecision,
-    location_label: &str,
-    pause_reason: Option<&str>,
-    theme_mode: ThemeMode,
-    room_mode: RoomLightMode,
-    toggle_preset: RoomLightMode,
-    room_auto_reset: bool,
-    blue_mode: BlueLightMode,
-    ddc_mode: DdcMode,
-    ddc_statuses: &[(String, DisplayDdcSnapshot)],
-    autostart_enabled: bool,
-    gdi_clamped_kelvin: Option<u32>,
-    gdi_extended_range: bool,
-) -> Option<u32> {
+pub fn show_context_menu(hwnd: HWND, st: &TrayMenuState<'_>) -> Option<u32> {
     // SAFETY: Creates native Win32 popup menus.
     let root_raw = unsafe { CreatePopupMenu() };
     if root_raw.is_null() {
@@ -224,24 +260,26 @@ pub fn show_context_menu(
     }
     let root = MenuGuard(root_raw);
 
+    let decision = st.decision;
     let theme_label = match decision.theme {
         Theme::Light => "Light",
         Theme::Dark => "Dark",
     };
     let kelvin_header = if !decision.blue_light_paused
-        && let Some(cap_k) = gdi_clamped_kelvin
+        && let Some(cap_k) = st.gdi_clamped_kelvin
         && cap_k > decision.target_kelvin
     {
         format!("{}K (GDI cap {}K)", decision.target_kelvin, cap_k)
     } else {
         format!("{}K", decision.target_kelvin)
     };
-    let room_header = match room_mode.tooltip_tag() {
+    let room_header = match st.room_mode.tooltip_tag() {
         Some(tag) => format!(" | {tag}"),
         None => String::new(),
     };
     let header = format!(
-        "{} ({}, ~{:.0} lx, sun {:.1}°) | {}{}",
+        "LumaSync v{} — {} ({}, ~{:.0} lx, sun {:.1}°) | {}{}",
+        env!("CARGO_PKG_VERSION"),
         theme_label,
         decision.theme_reason.label(),
         decision.estimated_lux.max(0.0),
@@ -250,12 +288,12 @@ pub fn show_context_menu(
         room_header
     );
     append_grayed(root.0, &header);
-    append_grayed(root.0, &format!("Location: {location_label}"));
-    if let Some(reason) = pause_reason {
+    append_grayed(root.0, &format!("Location: {}", st.location_label));
+    if let Some(reason) = st.pause_reason {
         append_grayed(root.0, &format!("Auto-Paused: {reason}"));
     }
 
-    for (idx, (_, snap)) in ddc_statuses.iter().enumerate() {
+    for (idx, (_, snap)) in st.ddc_statuses.iter().enumerate() {
         let line = format!(
             "Monitor {}: {} — {}",
             idx + 1,
@@ -264,23 +302,27 @@ pub fn show_context_menu(
         );
         append_grayed(root.0, &line);
     }
-    if ddc_statuses.is_empty() {
+    if st.ddc_statuses.is_empty() {
         append_grayed(root.0, "Monitors: Detecting...");
     }
 
     append_separator(root.0);
 
-    // Quick 1-click Light Room Mode switch at the top of controls
-    let active_tag = if room_mode.is_lit() {
-        room_mode.short_label()
+    // Quick 1-click Light Room Mode switch at the top of controls (with optional hotkey hint)
+    let active_tag = if st.room_mode.is_lit() {
+        st.room_mode.short_label()
     } else {
-        toggle_preset.short_label()
+        st.toggle_preset.short_label()
+    };
+    let toggle_label = match st.room_hotkey_label {
+        Some(hk) if !hk.is_empty() => format!("Light Room Mode ({active_tag})\t{hk}"),
+        _ => format!("Light Room Mode ({active_tag})"),
     };
     append_checked(
         root.0,
         CMD_ROOM_TOGGLE,
-        &format!("Light Room Mode ({active_tag})"),
-        room_mode.is_lit(),
+        &toggle_label,
+        st.room_mode.is_lit(),
     );
 
     // Room Lighting submenu
@@ -290,26 +332,32 @@ pub fn show_context_menu(
             room_menu_raw,
             CMD_ROOM_OFF,
             "Dark Room (Auto / Lights Off)",
-            room_mode == RoomLightMode::Off,
+            st.room_mode == RoomLightMode::Off,
         );
         append_checked(
             room_menu_raw,
             CMD_ROOM_WARM,
             "Warm Light (2700–3000K)",
-            room_mode == RoomLightMode::Warm,
+            st.room_mode == RoomLightMode::Warm,
         );
         append_checked(
             room_menu_raw,
             CMD_ROOM_NEUTRAL,
             "Neutral Light (3500–4500K)",
-            room_mode == RoomLightMode::Neutral,
+            st.room_mode == RoomLightMode::Neutral,
         );
         append_separator(room_menu_raw);
         append_checked(
             room_menu_raw,
+            CMD_ROOM_SCHEDULE,
+            &format!("Evening Schedule ({})", st.room_schedule_label),
+            st.room_schedule_enabled,
+        );
+        append_checked(
+            room_menu_raw,
             CMD_ROOM_AUTO_RESET,
             "Auto-Reset at Dawn",
-            room_auto_reset,
+            st.room_auto_reset,
         );
         append_submenu(root.0, room_menu_raw, "Room Lighting");
     }
@@ -323,19 +371,19 @@ pub fn show_context_menu(
             theme_menu_raw,
             CMD_THEME_AUTO,
             "Auto (Weather + Sun)",
-            theme_mode == ThemeMode::Auto,
+            st.theme_mode == ThemeMode::Auto,
         );
         append_checked(
             theme_menu_raw,
             CMD_THEME_LIGHT,
             "Force Light",
-            theme_mode == ThemeMode::ForceLight,
+            st.theme_mode == ThemeMode::ForceLight,
         );
         append_checked(
             theme_menu_raw,
             CMD_THEME_DARK,
             "Force Dark",
-            theme_mode == ThemeMode::ForceDark,
+            st.theme_mode == ThemeMode::ForceDark,
         );
         append_submenu(root.0, theme_menu_raw, "Theme");
     }
@@ -347,27 +395,27 @@ pub fn show_context_menu(
             blue_menu_raw,
             CMD_BLUE_ACTIVE,
             "Active",
-            matches!(blue_mode, BlueLightMode::Active),
+            matches!(st.blue_mode, BlueLightMode::Active),
         );
         append_checked(
             blue_menu_raw,
             CMD_BLUE_PAUSE_1H,
             "Pause 1h",
-            matches!(blue_mode, BlueLightMode::PausedUntil(_)),
+            matches!(st.blue_mode, BlueLightMode::PausedUntil(_)),
         );
         append_checked(
             blue_menu_raw,
             CMD_BLUE_PAUSE_DAWN,
             "Pause until Dawn",
-            matches!(blue_mode, BlueLightMode::PausedUntilDawn),
+            matches!(st.blue_mode, BlueLightMode::PausedUntilDawn),
         );
         append_checked(
             blue_menu_raw,
             CMD_BLUE_DISABLED,
             "Disabled",
-            matches!(blue_mode, BlueLightMode::Disabled),
+            matches!(st.blue_mode, BlueLightMode::Disabled),
         );
-        if !gdi_extended_range {
+        if !st.gdi_extended_range {
             append_separator(blue_menu_raw);
             append_item(
                 blue_menu_raw,
@@ -385,25 +433,30 @@ pub fn show_context_menu(
             ddc_menu_raw,
             CMD_DDC_AUTO,
             "Auto",
-            matches!(ddc_mode, DdcMode::Auto),
+            matches!(st.ddc_mode, DdcMode::Auto),
         );
         append_checked(
             ddc_menu_raw,
             CMD_DDC_PAUSE_1H,
             "Pause 1h",
-            matches!(ddc_mode, DdcMode::PausedUntil(_)),
+            matches!(st.ddc_mode, DdcMode::PausedUntil(_)),
         );
         append_checked(
             ddc_menu_raw,
             CMD_DDC_DISABLED,
             "Disabled",
-            matches!(ddc_mode, DdcMode::Disabled),
+            matches!(st.ddc_mode, DdcMode::Disabled),
         );
         append_separator(ddc_menu_raw);
         append_item(
             ddc_menu_raw,
             CMD_DDC_CALIBRATE_CURRENT,
             "Use Current Brightness as Day Max (100%)",
+        );
+        append_item(
+            ddc_menu_raw,
+            CMD_DDC_CALIBRATE_NIGHT_MIN,
+            "Use Current Brightness as Night Min (0%)",
         );
         append_submenu(root.0, ddc_menu_raw, "DDC/CI Brightness");
     }
@@ -416,12 +469,13 @@ pub fn show_context_menu(
     );
     append_item(root.0, CMD_DETECT_LOCATION, "Detect Location (IP)");
     append_item(root.0, CMD_OPEN_CONFIG, "Open config.toml");
+    append_item(root.0, CMD_OPEN_LOG, "Open lumasync.log");
     append_item(root.0, CMD_RELOAD_CONFIG, "Reload Config");
     append_checked(
         root.0,
         CMD_TOGGLE_AUTOSTART,
         "Start with Windows",
-        autostart_enabled,
+        st.autostart_enabled,
     );
     append_separator(root.0);
     append_item(root.0, CMD_EXIT, "Exit");
@@ -522,9 +576,13 @@ impl Drop for BitmapGuard {
     }
 }
 
-/// Generates an embedded 16x16 RGBA tray icon (warm sun-gold & twilight-indigo disc)
-/// with zero external `.ico` file dependencies.
-fn create_sun_moon_icon() -> HICON {
+/// Generates an embedded 16x16 RGBA tray icon reflecting the active room lighting state:
+/// - `Off`: warm sun-gold & twilight-indigo split disc
+/// - `Warm`: warm amber lamp glow with golden filament core (chandelier 2700–3000K)
+/// - `Neutral`: bright warm-ivory lamp glow with crisp rim (chandelier 3500–4500K)
+///
+/// Zero external `.ico` file dependencies.
+fn create_tray_icon(mode: RoomLightMode) -> HICON {
     const W: usize = 16;
     const H: usize = 16;
     let mut bgra = [0u8; W * H * 4];
@@ -536,22 +594,41 @@ fn create_sun_moon_icon() -> HICON {
             let dy = y as f64 - 7.5;
             let dist = (dx * dx + dy * dy).sqrt();
             let idx = (y * W + x) * 4;
-            if dist <= 6.2 {
-                // Split sun/moon contrast along diagonal
-                let is_sun = (x + y) <= 15;
-                if is_sun {
-                    // Warm amber-gold (BGRA)
-                    bgra[idx] = 45;
-                    bgra[idx + 1] = 195;
-                    bgra[idx + 2] = 255;
-                    bgra[idx + 3] = 255;
-                } else {
-                    // Deep slate-indigo (BGRA)
-                    bgra[idx] = 175;
-                    bgra[idx + 1] = 95;
-                    bgra[idx + 2] = 55;
-                    bgra[idx + 3] = 255;
-                }
+            if dist <= 6.4 {
+                let (b, g, r) = match mode {
+                    RoomLightMode::Off => {
+                        if dist > 6.2 {
+                            continue;
+                        }
+                        if (x + y) <= 15 {
+                            (45u8, 195u8, 255u8) // Warm amber-gold (sun)
+                        } else {
+                            (175u8, 95u8, 55u8) // Deep slate-indigo (moon)
+                        }
+                    }
+                    RoomLightMode::Warm => {
+                        if dist <= 3.0 {
+                            (140, 238, 255) // Bright warm-gold filament core
+                        } else if dist <= 5.2 {
+                            (35, 165, 255) // Warm amber glow
+                        } else {
+                            (20, 105, 200) // Crisp amber-bronze rim
+                        }
+                    }
+                    RoomLightMode::Neutral => {
+                        if dist <= 3.2 {
+                            (245, 252, 255) // Crisp ivory-white core
+                        } else if dist <= 5.2 {
+                            (170, 232, 255) // Soft warm-neutral halo
+                        } else {
+                            (70, 180, 235) // Soft golden-sky rim
+                        }
+                    }
+                };
+                bgra[idx] = b;
+                bgra[idx + 1] = g;
+                bgra[idx + 2] = r;
+                bgra[idx + 3] = 255;
                 let byte_idx = y * 2 + (x / 8);
                 mask[byte_idx] &= !(1u8 << (7 - (x % 8)));
             }

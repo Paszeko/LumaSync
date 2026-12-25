@@ -20,7 +20,7 @@ use crate::engine::{AutoPauseKind, DecisionEngine, EvalInput, Theme};
 use crate::logging::{parse_log_level, set_log_level};
 use crate::solar::calculate_solar_position;
 use crate::weather::http::PlatformHttpClient;
-use crate::weather::{CachedWeatherProvider, WeatherProvider, estimate_lux};
+use crate::weather::{CachedWeatherProvider, estimate_lux};
 
 const SIGINT: i32 = 2;
 const SIGTERM: i32 = 15;
@@ -113,18 +113,14 @@ pub fn run_daemon(mut cfg: Config) {
     let provider = CachedWeatherProvider::with_default_cache(PlatformHttpClient::default());
     let mut engine = DecisionEngine::new();
     engine.last_active_room_preset = cfg.room_light.default_preset;
-    engine.set_room_light_mode(cfg.room_light.mode);
+    engine.set_room_light_mode_from_config(cfg.room_light.mode);
     let mut last_theme: Option<Theme> = None;
     let mut last_pause = AutoPauseKind::None;
     let mut last_weather_fetch = Instant::now()
         .checked_sub(Duration::from_secs(24 * 3600))
         .unwrap_or_else(Instant::now);
-    let mut cached_sample = provider.load_cached_sample_sync(
-        cfg.location.latitude,
-        cfg.location.longitude,
-        Utc::now(),
-        &cfg,
-    );
+    let mut cached_payload =
+        provider.load_cached_payload_sync(cfg.location.latitude, cfg.location.longitude, &cfg);
 
     #[cfg(target_os = "linux")]
     let platform = linux::LinuxPlatform::new();
@@ -146,7 +142,7 @@ pub fn run_daemon(mut cfg: Config) {
             } else {
                 set_log_level(parse_log_level(&new_cfg.general.log_level));
                 engine.last_active_room_preset = new_cfg.room_light.default_preset;
-                engine.set_room_light_mode(new_cfg.room_light.mode);
+                engine.set_room_light_mode_from_config(new_cfg.room_light.mode);
                 cfg = new_cfg;
                 last_theme = None;
                 engine.clear_ddc_deadband_cache();
@@ -163,19 +159,28 @@ pub fn run_daemon(mut cfg: Config) {
         let refresh_every =
             Duration::from_secs(u64::from(cfg.weather.refresh_interval_minutes) * 60);
         if cfg.weather.enabled && last_weather_fetch.elapsed() >= refresh_every {
-            cached_sample = provider.get_sample(
-                cfg.location.latitude,
-                cfg.location.longitude,
-                utc_now,
-                &cfg,
-                false,
-            );
+            cached_payload = provider
+                .refresh_payload(
+                    cfg.location.latitude,
+                    cfg.location.longitude,
+                    utc_now,
+                    &cfg,
+                    false,
+                )
+                .map(|(payload, _)| payload);
             last_weather_fetch = Instant::now();
         }
 
         let solar =
             calculate_solar_position(utc_now, cfg.location.latitude, cfg.location.longitude);
-        let lux_est = estimate_lux(cached_sample.as_ref(), solar.elevation_deg);
+        let live_sample = if cfg.weather.enabled {
+            cached_payload.as_ref().and_then(|p| {
+                p.sample_at(cfg.location.latitude, cfg.location.longitude, utc_now, true)
+            })
+        } else {
+            None
+        };
+        let lux_est = estimate_lux(live_sample.as_ref(), solar.elevation_deg);
         let auto_pause = platform.detect_auto_pause(&cfg);
         if auto_pause != last_pause {
             log::info!(

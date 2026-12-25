@@ -1,7 +1,8 @@
 //! Configuration schema, `%APPDATA%\LumaSync\config.toml` loader,
 //! auto-generation, invariant clamping, and malformed-file recovery.
 
-use std::fs;
+use std::fs::{self, File};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use chrono::NaiveTime;
@@ -53,6 +54,10 @@ min_kelvin_delta = 30                  # Throttle gamma LUT updates during track
 mode = "off"                           # off | warm | neutral (evening/night room ceiling light)
 default_preset = "warm"                # Preset used by 1-click Light Room toggle (warm | neutral)
 auto_reset_at_dawn = true              # Automatically reset to off after sunrise
+hotkey = "Ctrl+Alt+L"                  # Global Windows toggle hotkey ("" to disable)
+schedule_enabled = false               # Optional automatic evening room-light window
+schedule_start = "17:00"               # Local HH:MM when schedule turns Light Room Mode on
+schedule_end = "23:00"                 # Local HH:MM when schedule returns to Dark Room
 warm_evening_kelvin = 3800             # Warm chandelier (2700-3000K): evening target
 warm_night_kelvin = 3300               # Warm chandelier: pre-sleep/night (100% GDI-safe)
 warm_overcast_kelvin = 4600            # Warm chandelier during dark overcast daytime
@@ -215,6 +220,10 @@ pub struct RoomLightConfig {
     pub mode: RoomLightMode,
     pub default_preset: RoomLightMode,
     pub auto_reset_at_dawn: bool,
+    pub hotkey: String,
+    pub schedule_enabled: bool,
+    pub schedule_start: String,
+    pub schedule_end: String,
     pub warm_evening_kelvin: u32,
     pub warm_night_kelvin: u32,
     pub warm_overcast_kelvin: u32,
@@ -337,6 +346,10 @@ impl Default for RoomLightConfig {
             mode: RoomLightMode::Off,
             default_preset: RoomLightMode::Warm,
             auto_reset_at_dawn: true,
+            hotkey: "Ctrl+Alt+L".to_string(),
+            schedule_enabled: false,
+            schedule_start: "17:00".to_string(),
+            schedule_end: "23:00".to_string(),
             warm_evening_kelvin: 3800,
             warm_night_kelvin: 3300,
             warm_overcast_kelvin: 4600,
@@ -555,6 +568,33 @@ impl Config {
             .unwrap_or_else(|| NaiveTime::from_hms_opt(7, 0, 0).unwrap_or_default())
     }
 
+    /// Parses `room_light.schedule_start` (`HH:MM`), falling back to `17:00`.
+    pub fn room_schedule_start(&self) -> NaiveTime {
+        parse_hhmm(&self.room_light.schedule_start)
+            .unwrap_or_else(|| NaiveTime::from_hms_opt(17, 0, 0).unwrap_or_default())
+    }
+
+    /// Parses `room_light.schedule_end` (`HH:MM`), falling back to `23:00`.
+    pub fn room_schedule_end(&self) -> NaiveTime {
+        parse_hhmm(&self.room_light.schedule_end)
+            .unwrap_or_else(|| NaiveTime::from_hms_opt(23, 0, 0).unwrap_or_default())
+    }
+
+    /// Returns `true` when `local_time` falls inside `[schedule_start, schedule_end)`,
+    /// handling both same-day windows (e.g. `17:00..23:00`) and overnight windows (`18:00..02:00`).
+    pub fn is_in_room_schedule(&self, local_time: NaiveTime) -> bool {
+        let start = self.room_schedule_start();
+        let end = self.room_schedule_end();
+        if start == end {
+            return false;
+        }
+        if start < end {
+            local_time >= start && local_time < end
+        } else {
+            local_time >= start || local_time < end
+        }
+    }
+
     /// Matches a monitor override by exact or case-insensitive substring match against `stable_id`.
     pub fn find_monitor_override(
         &self,
@@ -571,25 +611,144 @@ impl Config {
         })
     }
 
-    /// Inserts or updates a per-monitor DDC override in-place.
+    /// Calibrates a monitor's Day Max (`max_brightness`) while preserving any existing
+    /// custom `min_brightness` (if `< max_b`) and `offset`.
     #[cfg_attr(not(windows), allow(dead_code))]
-    pub fn upsert_monitor_override(&mut self, ov: MonitorDdcOverride) {
-        let id_lower = ov.id.trim().to_ascii_lowercase();
-        let name_lower = ov.friendly_name.trim().to_ascii_lowercase();
+    pub fn calibrate_monitor_day_max(
+        &mut self,
+        id: String,
+        friendly_name: String,
+        current_pct: u8,
+    ) {
+        let max_b = current_pct.clamp(10, 100);
+        let id_lower = id.trim().to_ascii_lowercase();
+        let name_lower = friendly_name.trim().to_ascii_lowercase();
         if let Some(existing) = self.ddc.monitors.iter_mut().find(|m| {
             let pat = m.id.trim().to_ascii_lowercase();
             let fname = m.friendly_name.trim().to_ascii_lowercase();
             (!pat.is_empty() && (id_lower.contains(&pat) || pat.contains(&id_lower)))
                 || (!fname.is_empty() && fname == name_lower)
         }) {
-            *existing = ov;
+            existing.id = id;
+            existing.friendly_name = friendly_name;
+            existing.enabled = true;
+            existing.max_brightness = max_b;
+            if existing.min_brightness >= max_b {
+                existing.min_brightness = (max_b / 5).clamp(1, max_b);
+            }
         } else {
-            self.ddc.monitors.push(ov);
+            let min_b = (max_b / 5).clamp(5, max_b);
+            self.ddc.monitors.push(MonitorDdcOverride {
+                id,
+                friendly_name,
+                enabled: true,
+                min_brightness: min_b,
+                max_brightness: max_b,
+                offset: 0,
+            });
+        }
+    }
+
+    /// Calibrates a monitor's Night Min (`min_brightness`) while preserving any existing
+    /// custom `max_brightness` (if `> min_b`) and `offset`.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn calibrate_monitor_night_min(
+        &mut self,
+        id: String,
+        friendly_name: String,
+        current_pct: u8,
+    ) {
+        let min_b = current_pct.min(95);
+        let id_lower = id.trim().to_ascii_lowercase();
+        let name_lower = friendly_name.trim().to_ascii_lowercase();
+        if let Some(existing) = self.ddc.monitors.iter_mut().find(|m| {
+            let pat = m.id.trim().to_ascii_lowercase();
+            let fname = m.friendly_name.trim().to_ascii_lowercase();
+            (!pat.is_empty() && (id_lower.contains(&pat) || pat.contains(&id_lower)))
+                || (!fname.is_empty() && fname == name_lower)
+        }) {
+            existing.id = id;
+            existing.friendly_name = friendly_name;
+            existing.enabled = true;
+            existing.min_brightness = min_b;
+            if existing.max_brightness <= min_b {
+                existing.max_brightness = min_b.saturating_add(10).min(100);
+            }
+        } else {
+            let max_b = min_b.saturating_mul(4).clamp(min_b.saturating_add(10), 100);
+            self.ddc.monitors.push(MonitorDdcOverride {
+                id,
+                friendly_name,
+                enabled: true,
+                min_brightness: min_b,
+                max_brightness: max_b,
+                offset: 0,
+            });
         }
     }
 }
 
-/// Persists `cfg` to disk as formatted TOML.
+/// Parses a human-readable hotkey string like `"Ctrl+Alt+L"` or `"Ctrl+Shift+F9"`
+/// into Win32 `(modifiers_with_norepeat, vk_code)`. Returns `None` if empty or invalid.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn parse_hotkey_spec(spec: &str) -> Option<(u32, u32)> {
+    const MOD_ALT: u32 = 0x0001;
+    const MOD_CONTROL: u32 = 0x0002;
+    const MOD_SHIFT: u32 = 0x0004;
+    const MOD_WIN: u32 = 0x0008;
+    const MOD_NOREPEAT: u32 = 0x4000;
+
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let mut mods: u32 = 0;
+    let mut vk: Option<u32> = None;
+
+    for raw_part in trimmed.split('+') {
+        let part = raw_part.trim().to_ascii_uppercase();
+        if part.is_empty() {
+            return None;
+        }
+        match part.as_str() {
+            "CTRL" | "CONTROL" => mods |= MOD_CONTROL,
+            "ALT" => mods |= MOD_ALT,
+            "SHIFT" => mods |= MOD_SHIFT,
+            "WIN" | "SUPER" => mods |= MOD_WIN,
+            key => {
+                if vk.is_some() {
+                    return None;
+                }
+                let code = if key.len() == 1 {
+                    let b = key.as_bytes()[0];
+                    if b.is_ascii_uppercase() || b.is_ascii_digit() {
+                        Some(u32::from(b))
+                    } else {
+                        None
+                    }
+                } else if let Some(num) = key.strip_prefix('F').and_then(|n| n.parse::<u32>().ok())
+                    && (1..=12).contains(&num)
+                {
+                    // VK_F1 = 0x70 .. VK_F12 = 0x7B
+                    Some(0x6F + num)
+                } else {
+                    None
+                }?;
+                vk = Some(code);
+            }
+        }
+    }
+
+    // Require at least one modifier so we never hijack a bare typing key globally.
+    if mods == 0 {
+        return None;
+    }
+    vk.map(|code| (mods | MOD_NOREPEAT, code))
+}
+
+/// Atomically persists `cfg` to disk as formatted TOML (`<file>.tmp` -> `sync_all` -> `rename`),
+/// ensuring a sudden crash or power loss never leaves a truncated `config.toml`.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn save_config_at(path: &Path, cfg: &Config) -> Result<(), String> {
     if let Some(parent) = path.parent() {
@@ -597,7 +756,37 @@ pub fn save_config_at(path: &Path, cfg: &Config) -> Result<(), String> {
     }
     let body =
         toml::to_string_pretty(cfg).map_err(|e| format!("Failed to serialize config: {e}"))?;
-    fs::write(path, body).map_err(|e| format!("Failed to write {}: {e}", path.display()))
+
+    let tmp_name = path
+        .file_name()
+        .map(|n| format!("{}.tmp", n.to_string_lossy()))
+        .unwrap_or_else(|| "config.toml.tmp".to_string());
+    let tmp_path = path.with_file_name(tmp_name);
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = File::create(&tmp_path)?;
+        f.write_all(body.as_bytes())?;
+        f.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "Failed to write temp config {}: {err}",
+            tmp_path.display()
+        ));
+    }
+
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "Failed to atomically replace {}: {err}",
+            path.display()
+        ));
+    }
+
+    Ok(())
 }
 
 /// Parses `HH:MM` (or `H:MM`) into `NaiveTime`.
@@ -837,5 +1026,83 @@ mod tests {
             cfg2.room_light.neutral_night_brightness_factor
                 <= cfg2.room_light.neutral_brightness_factor
         );
+    }
+
+    #[test]
+    fn atomic_save_replaces_config_without_leaving_tmp_file() {
+        let path = temp_config_path("atomic_save");
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+
+        let mut cfg = Config::default();
+        cfg.room_light.default_preset = RoomLightMode::Neutral;
+        cfg.room_light.schedule_enabled = true;
+
+        save_config_at(&path, &cfg).expect("first atomic save");
+        assert!(path.exists());
+        assert!(!path.with_file_name("config.toml.tmp").exists());
+
+        cfg.room_light.schedule_start = "18:30".to_string();
+        save_config_at(&path, &cfg).expect("overwrite atomic save");
+        assert!(!path.with_file_name("config.toml.tmp").exists());
+
+        let (reloaded, err) = load_or_create_at(&path);
+        assert!(err.is_none());
+        assert_eq!(reloaded.room_light.default_preset, RoomLightMode::Neutral);
+        assert!(reloaded.room_light.schedule_enabled);
+        assert_eq!(reloaded.room_light.schedule_start, "18:30");
+
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn hotkey_parser_validates_modifiers_and_keys() {
+        // Ctrl (0x2) | Alt (0x1) | NoRepeat (0x4000) + 'L' (0x4C)
+        assert_eq!(parse_hotkey_spec("Ctrl+Alt+L"), Some((0x4003, b'L' as u32)));
+        assert_eq!(
+            parse_hotkey_spec(" ctrl + shift + f9 "),
+            Some((0x4006, 0x78))
+        );
+        assert_eq!(parse_hotkey_spec("Win+Alt+1"), Some((0x4009, b'1' as u32)));
+        assert_eq!(parse_hotkey_spec(""), None);
+        assert_eq!(parse_hotkey_spec("L"), None); // bare key rejected
+        assert_eq!(parse_hotkey_spec("Ctrl+Alt+F13"), None);
+        assert_eq!(parse_hotkey_spec("Ctrl+Alt"), None);
+    }
+
+    #[test]
+    fn room_schedule_handles_same_day_and_overnight_windows() {
+        let mut cfg = Config::default();
+        cfg.room_light.schedule_start = "17:00".to_string();
+        cfg.room_light.schedule_end = "23:00".to_string();
+        assert!(!cfg.is_in_room_schedule(NaiveTime::from_hms_opt(16, 59, 0).unwrap()));
+        assert!(cfg.is_in_room_schedule(NaiveTime::from_hms_opt(17, 0, 0).unwrap()));
+        assert!(cfg.is_in_room_schedule(NaiveTime::from_hms_opt(22, 59, 0).unwrap()));
+        assert!(!cfg.is_in_room_schedule(NaiveTime::from_hms_opt(23, 0, 0).unwrap()));
+
+        // Overnight window 18:00..02:00
+        cfg.room_light.schedule_start = "18:00".to_string();
+        cfg.room_light.schedule_end = "02:00".to_string();
+        assert!(cfg.is_in_room_schedule(NaiveTime::from_hms_opt(23, 30, 0).unwrap()));
+        assert!(cfg.is_in_room_schedule(NaiveTime::from_hms_opt(1, 30, 0).unwrap()));
+        assert!(!cfg.is_in_room_schedule(NaiveTime::from_hms_opt(12, 0, 0).unwrap()));
+    }
+
+    #[test]
+    fn day_max_and_night_min_calibration_preserve_companion_bounds() {
+        let mut cfg = Config::default();
+        cfg.calibrate_monitor_day_max("id-1".into(), "LG HDR 4K".into(), 20);
+        assert_eq!(cfg.ddc.monitors[0].max_brightness, 20);
+        assert_eq!(cfg.ddc.monitors[0].min_brightness, 5);
+
+        cfg.ddc.monitors[0].offset = 3;
+        cfg.calibrate_monitor_night_min("id-1".into(), "LG HDR 4K".into(), 7);
+        assert_eq!(cfg.ddc.monitors[0].min_brightness, 7);
+        assert_eq!(cfg.ddc.monitors[0].max_brightness, 20);
+        assert_eq!(cfg.ddc.monitors[0].offset, 3);
+
+        cfg.calibrate_monitor_day_max("id-1".into(), "LG HDR 4K".into(), 25);
+        assert_eq!(cfg.ddc.monitors[0].min_brightness, 7);
+        assert_eq!(cfg.ddc.monitors[0].max_brightness, 25);
+        assert_eq!(cfg.ddc.monitors[0].offset, 3);
     }
 }

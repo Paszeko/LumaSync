@@ -74,6 +74,31 @@ fn write_dword(hkey: HKEY, value_name: &[u16], value: u32) -> Result<(), u32> {
     }
 }
 
+/// Reads the current Windows Dark/Light theme from HKCU Personalize so startup
+/// during an overcast day does not briefly flash Light Mode while debouncing.
+pub fn read_current_windows_theme(cfg: &ThemeConfig) -> Option<Theme> {
+    if !cfg.affect_apps && !cfg.affect_system {
+        return None;
+    }
+
+    let key_wide = to_wide_null(PERSONALIZE_KEY);
+    let mut hkey: HKEY = std::ptr::null_mut();
+    // SAFETY: `key_wide` is null-terminated; opens user-level HKCU Personalize key read-only.
+    let open_status =
+        unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, key_wide.as_ptr(), 0, KEY_READ, &mut hkey) };
+    if open_status != ERROR_SUCCESS || hkey.is_null() {
+        return None;
+    }
+    let guard = RegKeyGuard(hkey);
+
+    let val_name = if cfg.affect_apps {
+        to_wide_null("AppsUseLightTheme")
+    } else {
+        to_wide_null("SystemUsesLightTheme")
+    };
+    read_dword(guard.0, &val_name).map(|v| if v != 0 { Theme::Light } else { Theme::Dark })
+}
+
 /// Applies Windows Apps/System Dark or Light theme if needed, broadcasts
 /// `ImmersiveColorSet`, and optionally updates desktop wallpaper.
 pub fn apply_windows_theme(theme: Theme, cfg: &ThemeConfig) -> Result<bool, String> {

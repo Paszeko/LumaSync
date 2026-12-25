@@ -23,7 +23,7 @@ case "${OS}" in
   Linux)
     case "${ARCH}" in
       x86_64)        ASSET="lumasync-linux-x86_64" ;;
-      aarch64|arm64) ASSET="lumasync-linux-arm64" ;;
+      aarch64|arm64) ASSET="" ;;
       *) echo "Unsupported Linux architecture: ${ARCH}" >&2; exit 1 ;;
     esac
     ;;
@@ -33,7 +33,7 @@ case "${OS}" in
     ;;
 esac
 
-echo "Installing LumaSync (${ASSET}) to ${BIN_PATH} ..."
+echo "Installing LumaSync (${ASSET:-local-build}) to ${BIN_PATH} ..."
 mkdir -p "${INSTALL_DIR}"
 
 # Stop any running instance cleanly so display gamma restores first
@@ -56,6 +56,11 @@ if [ -n "${SCRIPT_DIR}" ] && [ -f "${SCRIPT_DIR}/target/release/lumasync" ]; the
   echo "Using local build: ${SCRIPT_DIR}/target/release/lumasync"
   cp -f "${SCRIPT_DIR}/target/release/lumasync" "${BIN_PATH}"
 else
+  if [ -z "${ASSET}" ]; then
+    echo "No prebuilt ${OS} ${ARCH} release asset is published yet." >&2
+    echo "Build locally with: cargo build --release && ./install.sh" >&2
+    exit 1
+  fi
   URL="https://github.com/${REPO}/releases/latest/download/${ASSET}"
   echo "Downloading ${URL} ..."
   curl -fsSL "${URL}" -o "${BIN_PATH}"

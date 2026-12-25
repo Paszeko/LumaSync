@@ -1,6 +1,6 @@
 [package]
 name = "lumasync"
-version = "0.3.1"
+version = "0.3.2"
 edition = "2024"
 description = "Native, ultra-lightweight cross-platform solar/weather Dark-Light mode, circadian blue-light filter, and DDC/CI brightness controller"
 
@@ -26,6 +26,7 @@ windows-sys = { version = "0.101", features = [
     "Win32_System_Threading",
     "Win32_UI_Accessibility",
     "Win32_UI_ColorSystem",
+    "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }

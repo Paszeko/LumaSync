@@ -7,6 +7,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -214,6 +215,13 @@ impl BrightnessBackend for Win32DdcBackend {
     }
 }
 
+/// Target profile boundary being calibrated from the monitor's current hardware brightness.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CalibrationKind {
+    DayMax,
+    NightMin,
+}
+
 #[derive(Debug, Clone)]
 pub enum DdcCommand {
     /// Topology changed, monitor woke, or manual re-detect requested.
@@ -223,8 +231,8 @@ pub enum DdcCommand {
     },
     /// Coalesced brightness target updates keyed by `stable_id`.
     SetTargets(HashMap<String, u8>),
-    /// Re-reads current VCP 0x10 brightness from all supported displays for Day Max calibration.
-    ReadCurrentBrightness,
+    /// Re-reads current VCP 0x10 brightness from all supported displays for calibration.
+    ReadCurrentBrightness(CalibrationKind),
     Shutdown,
 }
 
@@ -238,6 +246,8 @@ pub struct DisplayDdcSnapshot {
 pub struct WorkerOptions {
     pub probe_retries: u8,
     pub retry_delay: Duration,
+    pub write_retries: u8,
+    pub write_retry_delay: Duration,
     pub min_command_spacing: Duration,
 }
 
@@ -246,22 +256,32 @@ impl Default for WorkerOptions {
         Self {
             probe_retries: 2,
             retry_delay: Duration::from_millis(1000),
+            write_retries: 2,
+            write_retry_delay: Duration::from_millis(150),
             min_command_spacing: Duration::from_millis(60),
         }
     }
 }
 
+/// Number of consecutive completely failed write cycles before downgrading a supported monitor
+/// to `DdcStatus::Unsupported` (prevents a single transient I2C/OSD `err 0x1f` from disabling DDC).
+const MAX_CONSECUTIVE_WRITE_FAILURES: u8 = 3;
+
 struct DisplayRuntime {
     info: DisplayInfo,
     status: DdcStatus,
     last_io: Option<Instant>,
+    consecutive_write_failures: u8,
 }
+
+type CalibratedBatch = (CalibrationKind, Vec<(String, String, u8)>);
 
 /// Handle to the isolated `DdcWorker` thread.
 pub struct DdcWorkerHandle {
     tx: Sender<DdcCommand>,
+    stop_flag: Arc<AtomicBool>,
     statuses: Arc<Mutex<HashMap<String, DisplayDdcSnapshot>>>,
-    calibrated_readings: Arc<Mutex<Vec<(String, String, u8)>>>,
+    calibrated_readings: Arc<Mutex<Option<CalibratedBatch>>>,
     join: Option<JoinHandle<()>>,
 }
 
@@ -277,8 +297,10 @@ impl DdcWorkerHandle {
         F: FnOnce() -> B + Send + 'static,
     {
         let (tx, rx) = mpsc::channel();
+        let stop_flag = Arc::new(AtomicBool::new(false));
         let statuses = Arc::new(Mutex::new(HashMap::new()));
-        let calibrated_readings = Arc::new(Mutex::new(Vec::new()));
+        let calibrated_readings = Arc::new(Mutex::new(None));
+        let stop_bg = Arc::clone(&stop_flag);
         let statuses_bg = Arc::clone(&statuses);
         let cal_bg = Arc::clone(&calibrated_readings);
 
@@ -289,6 +311,7 @@ impl DdcWorkerHandle {
                 run_worker_loop(
                     backend,
                     rx,
+                    stop_bg,
                     statuses_bg,
                     cal_bg,
                     opts,
@@ -299,6 +322,7 @@ impl DdcWorkerHandle {
 
         Ok(Self {
             tx,
+            stop_flag,
             statuses,
             calibrated_readings,
             join: Some(join),
@@ -319,14 +343,15 @@ impl DdcWorkerHandle {
         items
     }
 
-    pub fn take_calibrated_readings(&self) -> Vec<(String, String, u8)> {
+    pub fn take_calibrated_readings(&self) -> Option<CalibratedBatch> {
         let Ok(mut guard) = self.calibrated_readings.lock() else {
-            return Vec::new();
+            return None;
         };
-        std::mem::take(&mut *guard)
+        guard.take()
     }
 
     pub fn shutdown(&mut self) {
+        self.stop_flag.store(true, Ordering::SeqCst);
         let _ = self.tx.send(DdcCommand::Shutdown);
         if let Some(handle) = self.join.take() {
             let _ = handle.join();
@@ -340,11 +365,33 @@ impl Drop for DdcWorkerHandle {
     }
 }
 
+/// Sleeps up to `duration` in short slices so shutdown signals interrupt probe/retry waits promptly.
+/// Returns `true` if interrupted by `stop_flag`.
+fn interruptible_sleep(duration: Duration, stop_flag: &AtomicBool) -> bool {
+    if duration.is_zero() {
+        return stop_flag.load(Ordering::Relaxed);
+    }
+    let deadline = Instant::now() + duration;
+    let slice = Duration::from_millis(50);
+    loop {
+        if stop_flag.load(Ordering::Relaxed) {
+            return true;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        thread::sleep((deadline - now).min(slice));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_worker_loop<B: BrightnessBackend>(
     mut backend: B,
     rx: Receiver<DdcCommand>,
+    stop_flag: Arc<AtomicBool>,
     shared_statuses: Arc<Mutex<HashMap<String, DisplayDdcSnapshot>>>,
-    shared_calibrated: Arc<Mutex<Vec<(String, String, u8)>>>,
+    shared_calibrated: Arc<Mutex<Option<CalibratedBatch>>>,
     opts: WorkerOptions,
     on_status_change: Box<dyn Fn() + Send>,
     on_calibrated: Box<dyn Fn() + Send>,
@@ -353,15 +400,18 @@ fn run_worker_loop<B: BrightnessBackend>(
     let spacing = opts.min_command_spacing.max(Duration::from_millis(50));
 
     while let Ok(first) = rx.recv() {
+        if stop_flag.load(Ordering::Relaxed) {
+            break;
+        }
         // Coalesce queued messages so stale brightness targets are superseded immediately.
         let mut pending_reconfig: Option<(Vec<DisplayInfo>, HashMap<String, u8>)> = None;
         let mut pending_targets: HashMap<String, u8> = HashMap::new();
-        let mut read_calibration = false;
+        let mut read_calibration: Option<CalibrationKind> = None;
         let mut should_shutdown = false;
 
         let mut ingest = |cmd: DdcCommand| match cmd {
             DdcCommand::Shutdown => should_shutdown = true,
-            DdcCommand::ReadCurrentBrightness => read_calibration = true,
+            DdcCommand::ReadCurrentBrightness(kind) => read_calibration = Some(kind),
             DdcCommand::Reconfigure {
                 displays: new_list,
                 targets_pct,
@@ -383,7 +433,7 @@ fn run_worker_loop<B: BrightnessBackend>(
             ingest(next);
         }
 
-        if should_shutdown {
+        if should_shutdown || stop_flag.load(Ordering::Relaxed) {
             break;
         }
 
@@ -393,19 +443,25 @@ fn run_worker_loop<B: BrightnessBackend>(
                 &mut displays,
                 new_list,
                 &targets_pct,
-                opts.probe_retries,
-                opts.retry_delay,
+                opts,
                 spacing,
+                &stop_flag,
             );
+            if stop_flag.load(Ordering::Relaxed) {
+                break;
+            }
             sync_shared_statuses(&displays, &shared_statuses);
             on_status_change();
             continue;
         }
 
-        if read_calibration {
-            let readings = read_all_current(&mut backend, &mut displays, spacing);
+        if let Some(kind) = read_calibration {
+            let readings = read_all_current(&mut backend, &mut displays, spacing, &stop_flag);
+            if stop_flag.load(Ordering::Relaxed) {
+                break;
+            }
             if let Ok(mut guard) = shared_calibrated.lock() {
-                *guard = readings;
+                *guard = Some((kind, readings));
             }
             sync_shared_statuses(&displays, &shared_statuses);
             on_calibrated();
@@ -413,7 +469,17 @@ fn run_worker_loop<B: BrightnessBackend>(
         }
 
         if !pending_targets.is_empty() {
-            let changed = apply_targets(&mut backend, &mut displays, &pending_targets, spacing);
+            let changed = apply_targets(
+                &mut backend,
+                &mut displays,
+                &pending_targets,
+                opts,
+                spacing,
+                &stop_flag,
+            );
+            if stop_flag.load(Ordering::Relaxed) {
+                break;
+            }
             if changed {
                 sync_shared_statuses(&displays, &shared_statuses);
                 on_status_change();
@@ -431,13 +497,19 @@ fn read_all_current<B: BrightnessBackend>(
     backend: &mut B,
     displays: &mut HashMap<String, DisplayRuntime>,
     spacing: Duration,
+    stop_flag: &AtomicBool,
 ) -> Vec<(String, String, u8)> {
     let mut out = Vec::new();
     for (id, rt) in displays.iter_mut() {
+        if stop_flag.load(Ordering::Relaxed) {
+            break;
+        }
         if !matches!(rt.status, DdcStatus::Supported { .. }) {
             continue;
         }
-        enforce_spacing(rt.last_io, spacing);
+        if enforce_spacing(rt.last_io, spacing, stop_flag) {
+            break;
+        }
         match backend.probe_vcp_luminance(&rt.info) {
             Ok((current_vcp, max_vcp)) if max_vcp > 0 => {
                 rt.last_io = Some(Instant::now());
@@ -464,14 +536,56 @@ fn read_all_current<B: BrightnessBackend>(
     out
 }
 
+/// Attempts `set_vcp_luminance`, dropping the cached handle and retrying up to `write_retries`
+/// times on transient I2C/OSD errors (e.g. `err 0x1f` / `ERROR_GEN_FAILURE`).
+fn write_luminance_with_retry<B: BrightnessBackend>(
+    backend: &mut B,
+    info: &DisplayInfo,
+    scaled: u32,
+    write_retries: u8,
+    write_retry_delay: Duration,
+    stop_flag: &AtomicBool,
+) -> Result<(), DdcError> {
+    let attempts = usize::from(write_retries) + 1;
+    let mut last_err = DdcError::VcpWriteFailed(0);
+    for attempt in 0..attempts {
+        if stop_flag.load(Ordering::Relaxed) {
+            return Err(last_err);
+        }
+        if attempt > 0 && interruptible_sleep(write_retry_delay, stop_flag) {
+            return Err(last_err);
+        }
+        match backend.set_vcp_luminance(info, scaled) {
+            Ok(()) => return Ok(()),
+            Err(DdcError::HdrLocked) => return Err(DdcError::HdrLocked),
+            Err(DdcError::Disconnected) => return Err(DdcError::Disconnected),
+            Err(err) => {
+                // Drop handle so the next attempt opens a fresh PHYSICAL_MONITOR handle.
+                backend.drop_display(&info.stable_id);
+                last_err = err;
+                if attempt + 1 < attempts {
+                    log::debug!(
+                        "Transient DDC write error for {} (attempt {}/{}): {}; retrying",
+                        info.friendly_name,
+                        attempt + 1,
+                        attempts,
+                        last_err
+                    );
+                }
+            }
+        }
+    }
+    Err(last_err)
+}
+
 fn handle_reconfigure<B: BrightnessBackend>(
     backend: &mut B,
     displays: &mut HashMap<String, DisplayRuntime>,
     new_list: Vec<DisplayInfo>,
     targets_pct: &HashMap<String, u8>,
-    probe_retries: u8,
-    retry_delay: Duration,
+    opts: WorkerOptions,
     spacing: Duration,
+    stop_flag: &AtomicBool,
 ) {
     let active_ids: HashSet<String> = new_list.iter().map(|d| d.stable_id.clone()).collect();
     let stale_ids: Vec<String> = displays
@@ -485,6 +599,9 @@ fn handle_reconfigure<B: BrightnessBackend>(
     }
 
     for info in new_list {
+        if stop_flag.load(Ordering::Relaxed) {
+            break;
+        }
         let id = info.stable_id.clone();
         let entry = displays
             .entry(id.clone())
@@ -492,8 +609,10 @@ fn handle_reconfigure<B: BrightnessBackend>(
                 info: info.clone(),
                 status: DdcStatus::Probing,
                 last_io: None,
+                consecutive_write_failures: 0,
             });
         entry.info = info.clone();
+        entry.consecutive_write_failures = 0;
 
         // Always re-drop and re-probe on Reconfigure (e.g., wake from sleep or input switch).
         backend.drop_display(&id);
@@ -503,10 +622,13 @@ fn handle_reconfigure<B: BrightnessBackend>(
         }
 
         let mut probed: Option<(u32, u32)> = None;
-        let attempts = usize::from(probe_retries) + 1;
+        let attempts = usize::from(opts.probe_retries) + 1;
         for attempt in 0..attempts {
-            if attempt > 0 && !retry_delay.is_zero() {
-                thread::sleep(retry_delay);
+            if stop_flag.load(Ordering::Relaxed) {
+                return;
+            }
+            if attempt > 0 && interruptible_sleep(opts.retry_delay, stop_flag) {
+                return;
             }
             match backend.probe_vcp_luminance(&info) {
                 Ok(vals) => {
@@ -540,12 +662,22 @@ fn handle_reconfigure<B: BrightnessBackend>(
                 entry.last_io = Some(Instant::now());
 
                 if let Some(&target_pct) = targets_pct.get(&id) {
-                    enforce_spacing(entry.last_io, spacing);
+                    if enforce_spacing(entry.last_io, spacing, stop_flag) {
+                        return;
+                    }
                     let scaled = scale_percent_to_vcp(target_pct, max_vcp);
-                    match backend.set_vcp_luminance(&info, scaled) {
+                    match write_luminance_with_retry(
+                        backend,
+                        &info,
+                        scaled,
+                        opts.write_retries,
+                        opts.write_retry_delay,
+                        stop_flag,
+                    ) {
                         Ok(()) => {
                             last_percent = target_pct;
                             entry.last_io = Some(Instant::now());
+                            entry.consecutive_write_failures = 0;
                             entry.status = DdcStatus::Supported {
                                 current_vcp: scaled,
                                 max_vcp,
@@ -555,14 +687,23 @@ fn handle_reconfigure<B: BrightnessBackend>(
                         Err(DdcError::HdrLocked) => {
                             entry.status = DdcStatus::HdrLocked;
                         }
+                        Err(DdcError::Disconnected) => {
+                            backend.drop_display(&id);
+                            entry.status = DdcStatus::Unsupported;
+                        }
                         Err(err) => {
+                            // Probe succeeded, so keep Supported and retry on next schedule tick.
+                            entry.consecutive_write_failures = 1;
+                            entry.status = DdcStatus::Supported {
+                                current_vcp,
+                                max_vcp,
+                                last_percent,
+                            };
                             log::warn!(
-                                "Initial DDC sync failed for {}: {}",
+                                "Initial DDC sync failed transiently for {} ({}); keeping DDC active for next update",
                                 info.friendly_name,
                                 err
                             );
-                            backend.drop_display(&id);
-                            entry.status = DdcStatus::Unsupported;
                         }
                     }
                 } else {
@@ -589,11 +730,16 @@ fn apply_targets<B: BrightnessBackend>(
     backend: &mut B,
     displays: &mut HashMap<String, DisplayRuntime>,
     targets_pct: &HashMap<String, u8>,
+    opts: WorkerOptions,
     spacing: Duration,
+    stop_flag: &AtomicBool,
 ) -> bool {
     let mut any_status_changed = false;
 
     for (id, &pct) in targets_pct {
+        if stop_flag.load(Ordering::Relaxed) {
+            break;
+        }
         let Some(rt) = displays.get_mut(id) else {
             continue;
         };
@@ -602,11 +748,21 @@ fn apply_targets<B: BrightnessBackend>(
             continue;
         };
 
-        enforce_spacing(rt.last_io, spacing);
+        if enforce_spacing(rt.last_io, spacing, stop_flag) {
+            break;
+        }
         let scaled = scale_percent_to_vcp(pct, max_vcp);
-        match backend.set_vcp_luminance(&rt.info, scaled) {
+        match write_luminance_with_retry(
+            backend,
+            &rt.info,
+            scaled,
+            opts.write_retries,
+            opts.write_retry_delay,
+            stop_flag,
+        ) {
             Ok(()) => {
                 rt.last_io = Some(Instant::now());
+                rt.consecutive_write_failures = 0;
                 rt.status = DdcStatus::Supported {
                     current_vcp: scaled,
                     max_vcp,
@@ -628,14 +784,27 @@ fn apply_targets<B: BrightnessBackend>(
                 any_status_changed = true;
             }
             Err(err) => {
-                log::warn!(
-                    "DDC write failed for {}: {}; skipping until next topology event",
-                    rt.info.friendly_name,
-                    err
-                );
-                backend.drop_display(id);
-                rt.status = DdcStatus::Unsupported;
-                any_status_changed = true;
+                rt.last_io = Some(Instant::now());
+                rt.consecutive_write_failures = rt.consecutive_write_failures.saturating_add(1);
+                if rt.consecutive_write_failures >= MAX_CONSECUTIVE_WRITE_FAILURES {
+                    log::warn!(
+                        "DDC write failed for {} after {} consecutive cycles ({}); skipping until next topology event",
+                        rt.info.friendly_name,
+                        rt.consecutive_write_failures,
+                        err
+                    );
+                    backend.drop_display(id);
+                    rt.status = DdcStatus::Unsupported;
+                    any_status_changed = true;
+                } else {
+                    log::warn!(
+                        "Transient DDC write glitch for {} ({}/{}, {}); will retry on next brightness update",
+                        rt.info.friendly_name,
+                        rt.consecutive_write_failures,
+                        MAX_CONSECUTIVE_WRITE_FAILURES,
+                        err
+                    );
+                }
             }
         }
     }
@@ -643,13 +812,14 @@ fn apply_targets<B: BrightnessBackend>(
     any_status_changed
 }
 
-fn enforce_spacing(last_io: Option<Instant>, spacing: Duration) {
+fn enforce_spacing(last_io: Option<Instant>, spacing: Duration, stop_flag: &AtomicBool) -> bool {
     if let Some(prev) = last_io {
         let elapsed = prev.elapsed();
         if elapsed < spacing {
-            thread::sleep(spacing - elapsed);
+            return interruptible_sleep(spacing - elapsed, stop_flag);
         }
     }
+    stop_flag.load(Ordering::Relaxed)
 }
 
 fn sync_shared_statuses(
@@ -679,6 +849,7 @@ mod tests {
     struct MockState {
         max_vcp: HashMap<String, u32>,
         fail_probe_remaining: HashMap<String, u8>,
+        fail_write_remaining: HashMap<String, u8>,
         disconnect_on_write: HashSet<String>,
         written: Vec<(String, u32)>,
         dropped: Vec<String>,
@@ -712,6 +883,12 @@ mod tests {
             if st.disconnect_on_write.contains(&display.stable_id) {
                 return Err(DdcError::Disconnected);
             }
+            if let Some(rem) = st.fail_write_remaining.get_mut(&display.stable_id)
+                && *rem > 0
+            {
+                *rem -= 1;
+                return Err(DdcError::VcpWriteFailed(0x1f));
+            }
             st.written.push((display.stable_id.clone(), scaled_value));
             Ok(())
         }
@@ -736,6 +913,8 @@ mod tests {
         WorkerOptions {
             probe_retries: 2,
             retry_delay: Duration::from_millis(1),
+            write_retries: 2,
+            write_retry_delay: Duration::from_millis(1),
             min_command_spacing: Duration::from_millis(50),
         }
     }
@@ -896,5 +1075,89 @@ mod tests {
         );
         assert!(st.written.contains(&("mon-1".to_string(), 92)));
         assert!(st.written.contains(&("mon-new".to_string(), 32)));
+    }
+
+    #[test]
+    fn transient_write_glitch_recovers_and_only_drops_after_consecutive_failures() {
+        let state = Arc::new(Mutex::new(MockState::default()));
+        {
+            let mut st = state.lock().unwrap();
+            st.max_vcp.insert("mon-glitch".to_string(), 100);
+            st.max_vcp.insert("mon-dead".to_string(), 100);
+        }
+
+        let state_for_worker = Arc::clone(&state);
+        let mut worker = DdcWorkerHandle::spawn(
+            move || MockBrightnessBackend {
+                state: state_for_worker,
+            },
+            fast_opts(),
+            Box::new(|| {}),
+            Box::new(|| {}),
+        )
+        .unwrap();
+
+        worker.send(DdcCommand::Reconfigure {
+            displays: vec![
+                disp("mon-glitch", "LG HDR 4K", false),
+                disp("mon-dead", "Dead DDC", false),
+            ],
+            targets_pct: HashMap::new(),
+        });
+        thread::sleep(Duration::from_millis(80));
+
+        // Inject 2 transient 0x1f errors on mon-glitch (within write_retries=2 -> recovers on 3rd attempt)
+        // and permanent 0x1f errors on mon-dead (fails all 3 cycles -> downgraded after 3rd cycle).
+        {
+            let mut st = state.lock().unwrap();
+            st.fail_write_remaining.insert("mon-glitch".to_string(), 2);
+            st.fail_write_remaining.insert("mon-dead".to_string(), 50);
+        }
+
+        // Cycle 1: mon-glitch recovers to 15%, mon-dead fails cycle 1/3 (stays Supported)
+        let mut m1 = HashMap::new();
+        m1.insert("mon-glitch".to_string(), 15);
+        m1.insert("mon-dead".to_string(), 15);
+        worker.send(DdcCommand::SetTargets(m1));
+        thread::sleep(Duration::from_millis(120));
+
+        let snap1: HashMap<String, DisplayDdcSnapshot> =
+            worker.snapshot_statuses().into_iter().collect();
+        assert!(matches!(
+            snap1["mon-glitch"].status,
+            DdcStatus::Supported {
+                last_percent: 15,
+                ..
+            }
+        ));
+        assert!(matches!(
+            snap1["mon-dead"].status,
+            DdcStatus::Supported { .. }
+        ));
+
+        // Cycle 2: mon-dead fails cycle 2/3 (still Supported)
+        let mut m2 = HashMap::new();
+        m2.insert("mon-dead".to_string(), 20);
+        worker.send(DdcCommand::SetTargets(m2));
+        thread::sleep(Duration::from_millis(120));
+        let snap2: HashMap<String, DisplayDdcSnapshot> =
+            worker.snapshot_statuses().into_iter().collect();
+        assert!(matches!(
+            snap2["mon-dead"].status,
+            DdcStatus::Supported { .. }
+        ));
+
+        // Cycle 3: mon-dead fails cycle 3/3 -> now downgraded to Unsupported
+        let mut m3 = HashMap::new();
+        m3.insert("mon-dead".to_string(), 25);
+        worker.send(DdcCommand::SetTargets(m3));
+        thread::sleep(Duration::from_millis(120));
+        worker.shutdown();
+
+        let snap3: HashMap<String, DisplayDdcSnapshot> =
+            worker.snapshot_statuses().into_iter().collect();
+        assert_eq!(snap3["mon-dead"].status, DdcStatus::Unsupported);
+        let st = state.lock().unwrap();
+        assert!(st.written.contains(&("mon-glitch".to_string(), 15)));
     }
 }

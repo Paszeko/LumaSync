@@ -32,7 +32,8 @@ pub struct LuxEstimate {
     pub storm_corrected: bool,
 }
 
-/// Pluggable weather source (real HTTP+cache or offline/mock for tests).
+/// Pluggable weather source (test helper around `CachedWeatherProvider::refresh_payload`).
+#[cfg(test)]
 pub trait WeatherProvider: Send + Sync {
     fn get_sample(
         &self,
@@ -44,8 +45,11 @@ pub trait WeatherProvider: Send + Sync {
     ) -> Option<WeatherSample>;
 }
 
+/// Cached 48-hour Open-Meteo hourly forecast plus latest IMGW-PIB synop observation.
+/// Stored in RAM so every evaluation tick can re-interpolate for live `Utc::now()`
+/// and expire stale IMGW readings without issuing network requests.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct CachedForecastPayload {
+pub struct CachedForecastPayload {
     fetched_at_utc: DateTime<Utc>,
     #[serde(default)]
     imgw_fetched_at_utc: Option<DateTime<Utc>>,
@@ -53,6 +57,33 @@ struct CachedForecastPayload {
     longitude: f64,
     hourly: Vec<HourlyForecast>,
     imgw: Option<ImgwObservation>,
+}
+
+impl CachedForecastPayload {
+    /// Checks whether this payload matches `(lat, lon)` within ~5 km.
+    pub fn matches_location(&self, lat: f64, lon: f64) -> bool {
+        (self.latitude - lat).abs() < 0.05 && (self.longitude - lon).abs() < 0.05
+    }
+
+    /// Interpolates the 48h hourly array at live `now` and attaches IMGW only if within TTL.
+    pub fn sample_at(
+        &self,
+        lat: f64,
+        lon: f64,
+        now: DateTime<Utc>,
+        from_cache: bool,
+    ) -> Option<WeatherSample> {
+        if !self.matches_location(lat, lon) {
+            return None;
+        }
+        let forecast = interpolate_hourly(&self.hourly, now)?;
+        let imgw = fresh_imgw(self, now);
+        Some(WeatherSample {
+            forecast,
+            imgw,
+            from_cache,
+        })
+    }
 }
 
 const IMGW_MAX_AGE_MINUTES: i64 = 75;
@@ -85,8 +116,29 @@ impl<C: HttpClient> CachedWeatherProvider<C> {
         Self::new(client, default_cache_dir())
     }
 
-    /// Reads an existing disk cache sample synchronously without performing any network I/O
+    /// Reads an existing 48h disk cache payload synchronously without performing any network I/O
     /// (used at startup to avoid an overcast Light->Dark flash before the first HTTP refresh).
+    pub fn load_cached_payload_sync(
+        &self,
+        lat: f64,
+        lon: f64,
+        cfg: &Config,
+    ) -> Option<CachedForecastPayload> {
+        if !cfg.weather.enabled {
+            return None;
+        }
+        let payload = self.load_disk_cache()?;
+        if !payload.matches_location(lat, lon) {
+            return None;
+        }
+        if let Ok(mut guard) = self.ram_cache.lock() {
+            *guard = Some(payload.clone());
+        }
+        Some(payload)
+    }
+
+    /// Reads an existing disk cache sample synchronously at `now` without network I/O.
+    #[cfg(test)]
     pub fn load_cached_sample_sync(
         &self,
         lat: f64,
@@ -94,55 +146,20 @@ impl<C: HttpClient> CachedWeatherProvider<C> {
         now: DateTime<Utc>,
         cfg: &Config,
     ) -> Option<WeatherSample> {
-        if !cfg.weather.enabled {
-            return None;
-        }
-        let payload = self.load_disk_cache()?;
-        if (payload.latitude - lat).abs() >= 0.05 || (payload.longitude - lon).abs() >= 0.05 {
-            return None;
-        }
-        let forecast = interpolate_hourly(&payload.hourly, now)?;
-        let imgw = fresh_imgw(&payload, now);
-        if let Ok(mut guard) = self.ram_cache.lock() {
-            *guard = Some(payload);
-        }
-        Some(WeatherSample {
-            forecast,
-            imgw,
-            from_cache: true,
-        })
+        let payload = self.load_cached_payload_sync(lat, lon, cfg)?;
+        payload.sample_at(lat, lon, now, true)
     }
 
-    fn weather_cache_path(&self) -> PathBuf {
-        self.cache_dir.join("weather_cache.json")
-    }
-
-    fn station_cache_path(&self) -> PathBuf {
-        self.cache_dir.join("imgw_station.json")
-    }
-
-    fn load_disk_cache(&self) -> Option<CachedForecastPayload> {
-        let raw = fs::read_to_string(self.weather_cache_path()).ok()?;
-        serde_json::from_str::<CachedForecastPayload>(&raw).ok()
-    }
-
-    fn save_disk_cache(&self, payload: &CachedForecastPayload) {
-        let _ = fs::create_dir_all(&self.cache_dir);
-        if let Ok(json) = serde_json::to_string(payload) {
-            let _ = fs::write(self.weather_cache_path(), json);
-        }
-    }
-}
-
-impl<C: HttpClient> WeatherProvider for CachedWeatherProvider<C> {
-    fn get_sample(
+    /// Refreshes the 48h forecast bundle when stale or forced, falling back to cached disk/RAM
+    /// data if the network is unavailable. Returns `(payload, from_cache)`.
+    pub fn refresh_payload(
         &self,
         lat: f64,
         lon: f64,
         now: DateTime<Utc>,
         cfg: &Config,
         force_refresh: bool,
-    ) -> Option<WeatherSample> {
+    ) -> Option<(CachedForecastPayload, bool)> {
         if !cfg.weather.enabled {
             return None;
         }
@@ -156,14 +173,11 @@ impl<C: HttpClient> WeatherProvider for CachedWeatherProvider<C> {
             .and_then(|g| g.clone())
             .or_else(|| self.load_disk_cache());
 
-        let cache_matches_loc = |c: &CachedForecastPayload| -> bool {
-            (c.latitude - lat).abs() < 0.05 && (c.longitude - lon).abs() < 0.05
-        };
-
         let is_fresh = cached.as_ref().is_some_and(|c| {
-            !force_refresh && cache_matches_loc(c) && (now - c.fetched_at_utc) < max_age
+            !force_refresh && c.matches_location(lat, lon) && (now - c.fetched_at_utc) < max_age
         });
 
+        let mut from_cache = is_fresh;
         if !is_fresh {
             match fetch_forecast(&self.client, lat, lon) {
                 Ok(hourly) => {
@@ -197,27 +211,57 @@ impl<C: HttpClient> WeatherProvider for CachedWeatherProvider<C> {
                         *guard = Some(payload.clone());
                     }
                     cached = Some(payload);
+                    from_cache = false;
                 }
                 Err(err) => {
                     log::warn!(
                         "Weather refresh failed ({err}); attempting cached forecast fallback"
                     );
+                    from_cache = true;
                 }
             }
         }
 
         let payload = cached?;
-        if !cache_matches_loc(&payload) {
+        if !payload.matches_location(lat, lon) {
             return None;
         }
+        Some((payload, from_cache))
+    }
 
-        let forecast = interpolate_hourly(&payload.hourly, now)?;
-        let imgw = fresh_imgw(&payload, now);
-        Some(WeatherSample {
-            forecast,
-            imgw,
-            from_cache: is_fresh,
-        })
+    fn weather_cache_path(&self) -> PathBuf {
+        self.cache_dir.join("weather_cache.json")
+    }
+
+    fn station_cache_path(&self) -> PathBuf {
+        self.cache_dir.join("imgw_station.json")
+    }
+
+    fn load_disk_cache(&self) -> Option<CachedForecastPayload> {
+        let raw = fs::read_to_string(self.weather_cache_path()).ok()?;
+        serde_json::from_str::<CachedForecastPayload>(&raw).ok()
+    }
+
+    fn save_disk_cache(&self, payload: &CachedForecastPayload) {
+        let _ = fs::create_dir_all(&self.cache_dir);
+        if let Ok(json) = serde_json::to_string(payload) {
+            let _ = fs::write(self.weather_cache_path(), json);
+        }
+    }
+}
+
+#[cfg(test)]
+impl<C: HttpClient> WeatherProvider for CachedWeatherProvider<C> {
+    fn get_sample(
+        &self,
+        lat: f64,
+        lon: f64,
+        now: DateTime<Utc>,
+        cfg: &Config,
+        force_refresh: bool,
+    ) -> Option<WeatherSample> {
+        let (payload, from_cache) = self.refresh_payload(lat, lon, now, cfg, force_refresh)?;
+        payload.sample_at(lat, lon, now, from_cache)
     }
 }
 
@@ -306,9 +350,13 @@ pub fn estimate_lux(sample: Option<&WeatherSample>, solar_elevation_deg: f64) ->
     };
 
     // IMGW-PIB live synop correction: catch sudden local storms missed by hourly forecast.
+    // Note: IMGW `suma_opadu` is cumulative daily precipitation (reset at 06:00 UTC), so
+    // require elevated relative humidity (>= 82%) alongside >= 2.0 mm to avoid false storm
+    // darkening on a dry, sunny afternoon following morning rain.
     let mut storm_corrected = false;
     let k_imgw = if let Some(obs) = &sample.imgw {
-        let heavy_precip = obs.precipitation_mm >= 2.0;
+        let heavy_precip =
+            obs.precipitation_mm >= 2.0 && obs.humidity_pct.is_none_or(|h| h >= 82.0);
         let storm_front = obs.precipitation_mm >= 0.5
             && obs.pressure_hpa.is_some_and(|p| p < 1002.0)
             && obs.humidity_pct.is_some_and(|h| h >= 90.0);
@@ -535,5 +583,87 @@ mod tests {
         assert!((sync_stale_imgw.forecast.shortwave_radiation_wm2 - 400.0).abs() < 1e-6);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cached_payload_reinterpolates_live_without_network_and_expires_imgw() {
+        let dir = std::env::temp_dir().join(format!(
+            "lumasync_live_interp_{}_{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let mut map = HashMap::new();
+        map.insert(
+            "open-meteo.com".to_string(),
+            Ok(SAMPLE_OPEN_METEO_JSON.to_string()),
+        );
+        map.insert("imgw.pl".to_string(), Ok(SAMPLE_IMGW_JSON.to_string()));
+
+        let provider = CachedWeatherProvider::new(MockHttpClient::new(map), dir.clone());
+        let cfg = Config::default();
+
+        // Fetch once at 11:00 UTC (350 W/m2)
+        let t_fetch = Utc.with_ymd_and_hms(2026, 6, 21, 11, 0, 0).unwrap();
+        let (payload, from_cache) = provider
+            .refresh_payload(52.2297, 21.0122, t_fetch, &cfg, false)
+            .expect("initial payload");
+        assert!(!from_cache);
+        assert_eq!(provider.client.calls.load(Ordering::SeqCst), 2);
+
+        // Live evaluation at 11:00 -> 350 W/m2, IMGW fresh
+        let s0 = payload
+            .sample_at(52.2297, 21.0122, t_fetch, false)
+            .expect("sample at 11:00");
+        assert!((s0.forecast.shortwave_radiation_wm2 - 350.0).abs() < 1e-6);
+        assert!(s0.imgw.is_some());
+
+        // Live evaluation 60 min later (12:00 UTC) -> 420 W/m2 (zero HTTP calls!)
+        let t_plus_60 = Utc.with_ymd_and_hms(2026, 6, 21, 12, 0, 0).unwrap();
+        let s1 = payload
+            .sample_at(52.2297, 21.0122, t_plus_60, true)
+            .expect("sample at 12:00");
+        assert!((s1.forecast.shortwave_radiation_wm2 - 420.0).abs() < 1e-6);
+        assert!(s1.imgw.is_some());
+
+        // Live evaluation 120 min later (13:00 UTC) -> 400 W/m2, IMGW expired (> 75 min)
+        let t_plus_120 = Utc.with_ymd_and_hms(2026, 6, 21, 13, 0, 0).unwrap();
+        let s2 = payload
+            .sample_at(52.2297, 21.0122, t_plus_120, true)
+            .expect("sample at 13:00");
+        assert!((s2.forecast.shortwave_radiation_wm2 - 400.0).abs() < 1e-6);
+        assert!(s2.imgw.is_none());
+        assert_eq!(provider.client.calls.load(Ordering::SeqCst), 2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn imgw_daily_precipitation_does_not_darken_dry_sunny_afternoon() {
+        let dry_after_morning_rain = WeatherSample {
+            forecast: HourlyForecast {
+                time_utc: Utc.with_ymd_and_hms(2026, 6, 21, 14, 0, 0).unwrap(),
+                shortwave_radiation_wm2: 300.0,
+                direct_radiation_wm2: 200.0,
+                diffuse_radiation_wm2: 100.0,
+                cloud_cover_pct: 20.0,
+                cloud_cover_low_pct: 10.0,
+                cloud_cover_mid_pct: 10.0,
+                cloud_cover_high_pct: 0.0,
+                visibility_m: 24_000.0,
+                weather_code: 1,
+            },
+            imgw: Some(ImgwObservation {
+                station_id: "12375".to_string(),
+                station_name: "Warszawa".to_string(),
+                precipitation_mm: 4.5, // morning rain still in daily cumulative sum
+                humidity_pct: Some(55.0), // now dry & sunny
+                pressure_hpa: Some(1018.0),
+                wind_ms: Some(3.0),
+            }),
+            from_cache: false,
+        };
+        let est = estimate_lux(Some(&dry_after_morning_rain), 45.0);
+        assert!(!est.storm_corrected);
+        assert!((est.lux - 300.0 * 115.0).abs() < 1.0);
     }
 }

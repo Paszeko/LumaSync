@@ -20,8 +20,8 @@
    - Configurable coordinates in `config.toml`, one-shot IP geolocation (`Detect Location (IP)` in the tray menu or `auto_detect = true`), and active location displayed directly in the tray menu.
 
 2. **Real-Light Weather Modeling (Open-Meteo + IMGW-PIB)**
-   - Uses **Open-Meteo** 48-hour irradiance & layered cloud forecasts (`shortwave_radiation`, `cloud_cover_low/mid/high`, `visibility`, WMO codes) cached for 48h on disk.
-   - Automatically supplements with **IMGW-PIB** live Polish synoptic observations (nearest station matched via Haversine distance) to react quickly to sudden storms.
+   - Uses **Open-Meteo** 48-hour irradiance & layered cloud forecasts (`shortwave_radiation`, `cloud_cover_low/mid/high`, `visibility`, WMO codes) cached for 48h on disk and **re-interpolated live on every tick** in RAM without extra network traffic.
+   - Automatically supplements with **IMGW-PIB** live Polish synoptic observations (nearest station matched via Haversine distance, 75-min TTL + humidity guard) to react quickly to sudden storms.
    - **Schmitt-Trigger Hysteresis:** Switches to Dark Mode if sun `<= 0°` OR daytime illuminance stays below `4,500 lx` for `10 min`; returns to Light Mode only above `8,000 lx` AND sun `> 2°`.
 
 3. **Windows Theme & Wallpaper Control**
@@ -30,19 +30,19 @@
 
 4. **Circadian Blue-Light Filter (16-bit Gamma LUT)**
    - Smooth cosine transitions across golden hour/twilight (`6° -> -6°`, `6500K -> 3600K`), continuous **3-hour pre-sleep DLMO ramp** (Brown et al. 2022 / CIE TN 015:2023) to `2700K`, deep night (`2100K`), and dawn recovery (`6500K`), plus mild daytime warming (`5800K`) during weather-triggered Dark Mode.
-   - Multiplies against each display's captured original calibration LUT (never blind linear overwrite), skips HDR displays (`DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO` — restoring original LUTs on `SDR -> HDR` transitions), uses a Planckian-preserving `3300K` fallback on stock Windows GDI (preventing pink/magenta cast), auto-pauses on fullscreen/D3D or excluded apps (e.g. `Photoshop.exe`), and restores original LUTs on exit, `WM_ENDSESSION`, or panic.
+   - Multiplies against each display's captured original calibration LUT (never blind linear overwrite), skips HDR displays (`DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO` — restoring original LUTs on `SDR -> HDR` transitions), uses a Planckian-preserving `3300K` fallback on stock Windows GDI (preventing pink/magenta cast), auto-pauses on fullscreen/D3D or excluded apps (e.g. `Photoshop.exe`), and restores original LUTs immediately on exit, `WM_ENDSESSION`, or panic.
 
 5. **Thread-Isolated Hardware Brightness (DDC/CI)**
-   - Controls physical monitors via `dxva2.dll` VCP `0x10` on a dedicated coalescing `DdcWorker` thread with RAII `PHYSICAL_MONITOR` handle guards and `>= 50 ms` I2C spacing.
-   - Supports **relative per-monitor brightness ranges** (`[min_brightness, max_brightness]` mapped as `0%–100%` of the daily curve) and one-click **`Use Current Brightness as Day Max (100%)`** calibration from the tray menu.
+   - Controls physical monitors via `dxva2.dll` VCP `0x10` on a dedicated coalescing `DdcWorker` thread with RAII `PHYSICAL_MONITOR` handle guards, automatic retry on transient I2C/OSD glitches (e.g. `err 0x1f`), and `>= 50 ms` I2C spacing.
+   - Supports **relative per-monitor brightness ranges** (`[min_brightness, max_brightness]` mapped as `0%–100%` of the daily curve) and one-click **`Use Current Brightness as Day Max (100%)`** and **`Use Current Brightness as Night Min (0%)`** calibration from the tray menu.
    - Handles `WM_DISPLAYCHANGE`, `WM_DEVICECHANGE` (`GUID_DEVINTERFACE_MONITOR`), `GUID_CONSOLE_DISPLAY_STATE` display wake, `WTS_SESSION_UNLOCK`, and `TaskbarCreated` (`explorer.exe` restart) via an 1800 ms debounced reconfiguration pipeline.
 
 6. **Light Room Mode (Evening/Night Ceiling Light Switch)**
-   - Right-click (or left-click) the tray icon to toggle **`Light Room Mode`** or pick your room chandelier color under **`Room Lighting`**:
+   - Toggle instantly via the **tray icon** (which switches dynamically to a glowing lamp indicator when lit) or the configurable global hotkey (**`Ctrl+Alt+L`** by default, set `hotkey = ""` to disable):
      - **`Dark Room (Off)`**: Default dark-room circadian schedule (`3600K -> 2700K -> 2100K`, low DDC).
      - **`Warm Light (2700–3000K)`**: Harmonizes screen to **`3800K -> 3300K`** (100% stock GDI-safe, ~56–68% melanopic reduction) and lifts DDC brightness factor (`0.50 -> 0.42`) to compensate for LUT luminance loss and avoid dim-screen eye strain (~3:1 surround ratio, ISO 9241-303). Keeps Dark Mode by default (configurable via `warm_theme`).
      - **`Neutral Light (3500–4500K)`**: Harmonizes screen to **`4800K -> 4200K`** (~35–48% melanopic reduction) with DDC factor `0.65 -> 0.55` and Light Mode (`neutral_theme = "force_light"`, Piepenbrock et al. 2014).
-   - Auto-resets back to `Dark Room` after sunrise (`auto_reset_at_dawn = true`), preserves sunny-day priority, and adjusts gaming/fullscreen boost under lit rooms.
+   - Optional automatic **Evening Schedule** (`schedule_enabled = false`, `schedule_start = "17:00"`, `schedule_end = "23:00"` — toggleable from `Room Lighting` submenu; manual clicks always take priority until the next boundary), auto-reset at dawn (`auto_reset_at_dawn = true`), and sunny-day priority.
 
 ---
 
@@ -74,7 +74,7 @@ curl -fsSL https://raw.githubusercontent.com/Paszeko/LumaSync/main/uninstall.sh 
 | Dark / Light Theme | Native `HKCU` + `WM_SETTINGCHANGE` | Native AppleScript (`appearance preferences`) | GNOME (`gsettings`) & KDE (`plasma-apply-colorscheme`) |
 | Circadian Blue Light | Native 16-bit GDI LUT + HDR bypass | Native `CoreGraphics` FFI (`CGSetDisplayTransferByFormula`) | Wayland (`hyprsunset` / `gammastep`) & X11 (`sct` / `redshift` / `xrandr`) |
 | Hardware Brightness | Native `dxva2.dll` VCP `0x10` | `m1ddc` / `ddcctl` / `brightness` (if installed) | `ddcutil` + `brightnessctl` / `/sys/class/backlight` |
-| Light Room Mode | Tray toggle + `config.toml` | `config.toml` (`[room_light]`) + `SIGHUP` | `config.toml` (`[room_light]`) + `SIGHUP` |
+| Light Room Mode | Tray toggle + `Ctrl+Alt+L` + schedule | `config.toml` (`[room_light]`) + `SIGHUP` | `config.toml` (`[room_light]`) + `SIGHUP` |
 | Autostart | `HKCU\...\Run` + System Tray UI | `LaunchAgent` (`com.paszeko.lumasync`) | `systemd --user` (`lumasync.service`) |
 
 ## Building from Source
@@ -96,16 +96,16 @@ The standalone executable is output to `target\release\lumasync.exe`.
 
 On first launch, LumaSync generates `%APPDATA%\LumaSync\config.toml`. Malformed edits are preserved untouched while LumaSync falls back safely to defaults.
 
-### Calibrating Monitor Brightness (`25%` as `100%` Day Max)
+### Calibrating Monitor Brightness (`Day Max` & `Night Min`)
 If your monitor is too bright at 85% (common on 250–400 nit IPS displays):
-1. Set your preferred comfortable daytime brightness directly on the monitor OSD (e.g., `25%`).
-2. Right-click the LumaSync tray icon → **`DDC/CI Brightness`** → **`Use Current Brightness as Day Max (100%)`**.
-3. LumaSync saves a `[[ddc.monitors]]` profile keyed by your monitor's `DISPLAYCONFIG` ID and scales its daily curve proportionally between `min_brightness` (night) and `max_brightness` (sunny day).
+1. Set your preferred comfortable daytime brightness directly on the monitor OSD (e.g., `25%`) and click Tray → **`DDC/CI Brightness`** → **`Use Current Brightness as Day Max (100%)`**.
+2. Optionally, at night set your preferred minimum night brightness on the OSD (e.g., `5%`) and click **`Use Current Brightness as Night Min (0%)`**.
+3. LumaSync atomically saves your `[[ddc.monitors]]` profile keyed by your monitor's `DISPLAYCONFIG` ID (preserving the companion bound and `offset`) and scales its daily curve proportionally between `min_brightness` and `max_brightness`.
 
 ### Files & Paths
-- **Config:** `%APPDATA%\LumaSync\config.toml`
+- **Config:** `%APPDATA%\LumaSync\config.toml` (also reachable via Tray → **`Open config.toml`**)
 - **Weather / Location Caches:** `%LOCALAPPDATA%\LumaSync\weather_cache.json`, `imgw_station.json`, `location_cache.json`
-- **Rotating Logs:** `%LOCALAPPDATA%\LumaSync\lumasync.log` (`max 2 × 1 MiB`)
+- **Rotating Logs:** `%LOCALAPPDATA%\LumaSync\lumasync.log` (`max 2 × 1 MiB`, reachable via Tray → **`Open lumasync.log`**)
 
 ---
 

@@ -108,6 +108,8 @@ pub struct DecisionEngine {
     last_applied_kelvin: Option<u32>,
     last_monitor_brightness: HashMap<String, u8>,
     last_solar_elevation: f64,
+    last_in_room_schedule: Option<bool>,
+    room_manual_override: bool,
 }
 
 impl Default for DecisionEngine {
@@ -130,7 +132,20 @@ impl DecisionEngine {
             last_applied_kelvin: None,
             last_monitor_brightness: HashMap::new(),
             last_solar_elevation: 45.0,
+            last_in_room_schedule: None,
+            room_manual_override: false,
         }
+    }
+
+    /// Seeds the initial theme state from the OS registry at startup so restarting
+    /// during an overcast day does not briefly flash Light Mode while debouncing.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn seed_initial_theme(&mut self, theme: Theme) {
+        self.theme = theme;
+        self.theme_reason = match theme {
+            Theme::Light => ThemeReason::Daylight,
+            Theme::Dark => ThemeReason::OvercastDark,
+        };
     }
 
     #[cfg_attr(not(windows), allow(dead_code))]
@@ -141,11 +156,26 @@ impl DecisionEngine {
         }
     }
 
+    /// Manual user change to Light Room Mode (overrides any active evening schedule
+    /// until the next schedule boundary or dawn auto-reset).
     pub fn set_room_light_mode(&mut self, mode: RoomLightMode) {
         self.room_light_mode = mode;
         if mode.is_lit() {
             self.last_active_room_preset = mode;
         }
+        self.room_manual_override = true;
+        self.last_applied_kelvin = None;
+    }
+
+    /// Applies room-light configuration on startup or config reload without marking it as
+    /// a manual override, so an enabled evening schedule can take effect immediately.
+    pub fn set_room_light_mode_from_config(&mut self, mode: RoomLightMode) {
+        self.room_light_mode = mode;
+        if mode.is_lit() {
+            self.last_active_room_preset = mode;
+        }
+        self.room_manual_override = false;
+        self.last_in_room_schedule = None;
         self.last_applied_kelvin = None;
     }
 
@@ -178,6 +208,13 @@ impl DecisionEngine {
         self.last_monitor_brightness.clear();
     }
 
+    /// Clears the cached applied Kelvin so the next `evaluate()` always requests a fresh
+    /// gamma LUT apply (e.g. after monitor reconnect / wake from sleep).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn invalidate_applied_kelvin(&mut self) {
+        self.last_applied_kelvin = None;
+    }
+
     pub fn mark_kelvin_applied(&mut self, kelvin: u32) {
         self.last_applied_kelvin = Some(kelvin);
     }
@@ -202,6 +239,50 @@ impl DecisionEngine {
         {
             self.ddc_mode = DdcMode::Auto;
         }
+
+        // Optional evening room-light schedule: automatically enters/exits Light Room Mode
+        // at schedule boundaries while respecting manual toggles until the next boundary.
+        if cfg.room_light.schedule_enabled {
+            let in_window = cfg.is_in_room_schedule(input.local_time);
+            match self.last_in_room_schedule {
+                None => {
+                    if in_window && !self.room_manual_override && !self.room_light_mode.is_lit() {
+                        let preset = if self.last_active_room_preset.is_lit() {
+                            self.last_active_room_preset
+                        } else if cfg.room_light.default_preset.is_lit() {
+                            cfg.room_light.default_preset
+                        } else {
+                            RoomLightMode::Warm
+                        };
+                        self.room_light_mode = preset;
+                        self.last_applied_kelvin = None;
+                    }
+                }
+                Some(prev) if prev != in_window => {
+                    self.room_manual_override = false;
+                    let target = if in_window {
+                        if self.last_active_room_preset.is_lit() {
+                            self.last_active_room_preset
+                        } else if cfg.room_light.default_preset.is_lit() {
+                            cfg.room_light.default_preset
+                        } else {
+                            RoomLightMode::Warm
+                        }
+                    } else {
+                        RoomLightMode::Off
+                    };
+                    if self.room_light_mode != target {
+                        self.room_light_mode = target;
+                        self.last_applied_kelvin = None;
+                    }
+                }
+                Some(_) => {}
+            }
+            self.last_in_room_schedule = Some(in_window);
+        } else {
+            self.last_in_room_schedule = None;
+        }
+
         // Automatically reset Light Room Mode back to Dark Room after sunrise.
         if cfg.room_light.auto_reset_at_dawn
             && self.room_light_mode.is_lit()
@@ -209,6 +290,7 @@ impl DecisionEngine {
             && input.solar_elevation_deg > 0.0
         {
             self.room_light_mode = RoomLightMode::Off;
+            self.room_manual_override = false;
             self.last_applied_kelvin = None;
         }
         self.last_solar_elevation = input.solar_elevation_deg;
@@ -230,7 +312,9 @@ impl DecisionEngine {
         let blue_light_paused = user_blue_paused || auto_paused;
 
         let is_overcast_dark = self.theme_reason == ThemeReason::OvercastDark
-            || (self.theme_reason == ThemeReason::LightRoom && input.solar_elevation_deg > 0.0);
+            || (self.theme_reason == ThemeReason::LightRoom
+                && input.solar_elevation_deg > 0.0
+                && input.estimated_lux < cfg.weather.dark_threshold_lux);
 
         let scheduled_kelvin = compute_circadian_kelvin(
             input.solar_elevation_deg,
@@ -423,16 +507,23 @@ impl DecisionEngine {
             }
         }
 
-        // Apply room-lighting theme policy when outdoor conditions are dark (Night / OvercastDark).
-        if self.room_light_mode.is_lit() && self.theme == Theme::Dark {
+        // Apply room-lighting theme policy when a room ceiling light preset is active.
+        if self.room_light_mode.is_lit() {
             let policy = match self.room_light_mode {
                 RoomLightMode::Warm => cfg.room_light.warm_theme,
                 RoomLightMode::Neutral => cfg.room_light.neutral_theme,
                 RoomLightMode::Off => RoomThemePolicy::KeepAuto,
             };
-            if policy == RoomThemePolicy::ForceLight {
-                self.theme = Theme::Light;
-                self.theme_reason = ThemeReason::LightRoom;
+            match policy {
+                RoomThemePolicy::ForceLight if self.theme == Theme::Dark => {
+                    self.theme = Theme::Light;
+                    self.theme_reason = ThemeReason::LightRoom;
+                }
+                RoomThemePolicy::ForceDark if self.theme == Theme::Light => {
+                    self.theme = Theme::Dark;
+                    self.theme_reason = ThemeReason::LightRoom;
+                }
+                _ => {}
             }
         }
     }
@@ -1281,5 +1372,117 @@ mod tests {
         assert_eq!(overcast_warm.theme_reason, ThemeReason::OvercastDark);
         assert_eq!(overcast_warm.target_kelvin, 4600);
         assert!((overcast_warm.brightness_factor - 0.50).abs() < 1e-6);
+    }
+
+    #[test]
+    fn room_theme_force_dark_and_initial_theme_seed_and_schedule_work() {
+        let mut cfg = Config::default();
+        cfg.room_light.warm_theme = RoomThemePolicy::ForceDark;
+
+        // 1. RoomThemePolicy::ForceDark forces Dark Mode even during bright twilight/daylight.
+        let mut engine = DecisionEngine::new();
+        engine.set_room_light_mode(RoomLightMode::Warm);
+        let d = engine.evaluate(
+            &EvalInput {
+                utc_now: utc(14, 0),
+                local_time: local(15, 0),
+                solar_elevation_deg: 20.0,
+                estimated_lux: 18_000.0,
+                auto_pause: AutoPauseKind::None,
+            },
+            &cfg,
+        );
+        assert_eq!(d.theme, Theme::Dark);
+        assert_eq!(d.theme_reason, ThemeReason::LightRoom);
+
+        // 2. Seeding initial Dark theme prevents Light Mode flash on overcast restart.
+        let mut seeded = DecisionEngine::new();
+        seeded.seed_initial_theme(Theme::Dark);
+        let overcast = seeded.evaluate(
+            &EvalInput {
+                utc_now: utc(10, 0),
+                local_time: local(11, 0),
+                solar_elevation_deg: 15.0,
+                estimated_lux: 2_000.0,
+                auto_pause: AutoPauseKind::None,
+            },
+            &Config::default(),
+        );
+        assert_eq!(overcast.theme, Theme::Dark);
+
+        // 3. Optional evening schedule auto-engages at 17:00, respects manual Off until 23:00,
+        //    and auto-resets at 23:00.
+        let mut sched_cfg = Config::default();
+        sched_cfg.room_light.schedule_enabled = true;
+        sched_cfg.room_light.schedule_start = "17:00".to_string();
+        sched_cfg.room_light.schedule_end = "23:00".to_string();
+        sched_cfg.room_light.default_preset = RoomLightMode::Warm;
+
+        let mut sched_engine = DecisionEngine::new();
+        sched_engine.set_room_light_mode_from_config(RoomLightMode::Off);
+
+        // Before 17:00 -> stays Off
+        let before = sched_engine.evaluate(
+            &EvalInput {
+                utc_now: utc(15, 30),
+                local_time: local(16, 30),
+                solar_elevation_deg: 5.0,
+                estimated_lux: 5_000.0,
+                auto_pause: AutoPauseKind::None,
+            },
+            &sched_cfg,
+        );
+        assert_eq!(before.room_light_mode, RoomLightMode::Off);
+
+        // Entering 17:00 -> auto-engages Warm
+        let entered = sched_engine.evaluate(
+            &EvalInput {
+                utc_now: utc(16, 5),
+                local_time: local(17, 5),
+                solar_elevation_deg: -4.0,
+                estimated_lux: 0.0,
+                auto_pause: AutoPauseKind::None,
+            },
+            &sched_cfg,
+        );
+        assert_eq!(entered.room_light_mode, RoomLightMode::Warm);
+
+        // Manual Off inside window is respected
+        sched_engine.set_room_light_mode(RoomLightMode::Off);
+        let manual_off = sched_engine.evaluate(
+            &EvalInput {
+                utc_now: utc(18, 0),
+                local_time: local(19, 0),
+                solar_elevation_deg: -15.0,
+                estimated_lux: 0.0,
+                auto_pause: AutoPauseKind::None,
+            },
+            &sched_cfg,
+        );
+        assert_eq!(manual_off.room_light_mode, RoomLightMode::Off);
+
+        // Manually back to Neutral inside window -> auto-resets to Off when leaving 23:00
+        sched_engine.set_room_light_mode(RoomLightMode::Neutral);
+        let _ = sched_engine.evaluate(
+            &EvalInput {
+                utc_now: utc(21, 0),
+                local_time: local(22, 0),
+                solar_elevation_deg: -25.0,
+                estimated_lux: 0.0,
+                auto_pause: AutoPauseKind::None,
+            },
+            &sched_cfg,
+        );
+        let exited = sched_engine.evaluate(
+            &EvalInput {
+                utc_now: utc(22, 5),
+                local_time: local(23, 5),
+                solar_elevation_deg: -30.0,
+                estimated_lux: 0.0,
+                auto_pause: AutoPauseKind::None,
+            },
+            &sched_cfg,
+        );
+        assert_eq!(exited.room_light_mode, RoomLightMode::Off);
     }
 }

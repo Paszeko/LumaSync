@@ -224,13 +224,12 @@ impl LinuxPlatform {
             return AutoPauseKind::GameOrFullscreen;
         }
 
-        // X11 active window fullscreen + /proc/<pid>/exe check
+        // X11 active window /proc/<pid>/exe + fullscreen check.
+        // Prioritize color-critical excluded apps over fullscreen so fullscreen Photoshop/Resolve/GIMP
+        // gets exact 6500K + frozen DDC instead of the game profile.
         if self.has_xprop
             && let Some(win_id) = active_x11_window_id()
         {
-            if cfg.pause.pause_on_fullscreen && x11_window_is_fullscreen(&win_id) {
-                return AutoPauseKind::GameOrFullscreen;
-            }
             if let Some(exe) = x11_window_exe_path(&win_id) {
                 let base = exe.rsplit('/').next().unwrap_or(&exe);
                 if cfg
@@ -246,6 +245,9 @@ impl LinuxPlatform {
                 {
                     return AutoPauseKind::GameOrFullscreen;
                 }
+            }
+            if cfg.pause.pause_on_fullscreen && x11_window_is_fullscreen(&win_id) {
+                return AutoPauseKind::GameOrFullscreen;
             }
         }
 

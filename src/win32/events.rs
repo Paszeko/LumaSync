@@ -26,6 +26,7 @@ use windows_sys::Win32::System::Threading::{
     OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey};
 use windows_sys::Win32::UI::Shell::{
     QUNS_BUSY, QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState,
 };
@@ -39,39 +40,40 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     PostQuitMessage, RegisterClassExW, RegisterDeviceNotificationW, RegisterWindowMessageW,
     SetTimer, SetWindowLongPtrW, TranslateMessage, UnregisterDeviceNotification,
     WINEVENT_OUTOFCONTEXT, WM_APP, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_DEVICECHANGE,
-    WM_DISPLAYCHANGE, WM_ENDSESSION, WM_LBUTTONUP, WM_POWERBROADCAST, WM_QUERYENDSESSION,
-    WM_RBUTTONUP, WM_TIMER, WM_WTSSESSION_CHANGE, WNDCLASSEXW, WS_CAPTION, WS_OVERLAPPED,
-    WS_THICKFRAME, WTS_SESSION_UNLOCK,
+    WM_DISPLAYCHANGE, WM_ENDSESSION, WM_HOTKEY, WM_LBUTTONUP, WM_POWERBROADCAST,
+    WM_QUERYENDSESSION, WM_RBUTTONUP, WM_TIMER, WM_WTSSESSION_CHANGE, WNDCLASSEXW, WS_CAPTION,
+    WS_OVERLAPPED, WS_THICKFRAME, WTS_SESSION_UNLOCK,
 };
 use windows_sys::core::GUID;
 
 use crate::config::{
-    Config, MonitorDdcOverride, RoomLightMode, ThemeMode, default_cache_dir, default_config_path,
-    load_or_create_at, save_config_at,
+    Config, RoomLightMode, ThemeMode, default_cache_dir, default_config_path, load_or_create_at,
+    parse_hotkey_spec, save_config_at,
 };
 use crate::engine::{AutoPauseKind, BlueLightMode, DdcMode, DecisionEngine, EvalInput};
-use crate::logging::{parse_log_level, set_log_level};
+use crate::logging::{default_log_path, parse_log_level, set_log_level};
 use crate::solar::calculate_solar_position;
 use crate::weather::http::WinHttpClient;
 use crate::weather::imgw::{is_in_poland, nearest_station};
 use crate::weather::open_meteo::{GeoCoordinates, detect_location_fresh};
-use crate::weather::{CachedWeatherProvider, WeatherProvider, WeatherSample, estimate_lux};
+use crate::weather::{CachedForecastPayload, CachedWeatherProvider, WeatherSample, estimate_lux};
 
 use super::autostart;
-use super::ddc::{DdcCommand, DdcWorkerHandle, Win32DdcBackend, WorkerOptions};
+use super::ddc::{CalibrationKind, DdcCommand, DdcWorkerHandle, Win32DdcBackend, WorkerOptions};
 use super::display_topology::{DisplayInfo, enumerate_displays};
 use super::gamma::{
     GammaApplyReport, RampState, apply_kelvin_to_displays, is_extended_gamma_range_enabled,
     launch_unlock_gdi_gamma_uac, restore_all_original_ramps, restore_original_for_display,
 };
-use super::theme::apply_windows_theme;
+use super::theme::{apply_windows_theme, read_current_windows_theme};
 use super::tray::{
     CMD_BLUE_ACTIVE, CMD_BLUE_DISABLED, CMD_BLUE_PAUSE_1H, CMD_BLUE_PAUSE_DAWN,
-    CMD_BLUE_UNLOCK_GDI, CMD_DDC_AUTO, CMD_DDC_CALIBRATE_CURRENT, CMD_DDC_DISABLED,
-    CMD_DDC_PAUSE_1H, CMD_DETECT_LOCATION, CMD_EXIT, CMD_OPEN_CONFIG, CMD_REFRESH_ALL,
-    CMD_RELOAD_CONFIG, CMD_ROOM_AUTO_RESET, CMD_ROOM_NEUTRAL, CMD_ROOM_OFF, CMD_ROOM_TOGGLE,
-    CMD_ROOM_WARM, CMD_THEME_AUTO, CMD_THEME_DARK, CMD_THEME_LIGHT, CMD_TOGGLE_AUTOSTART,
-    TrayHandle, format_tray_tooltip, open_file_in_shell, show_context_menu,
+    CMD_BLUE_UNLOCK_GDI, CMD_DDC_AUTO, CMD_DDC_CALIBRATE_CURRENT, CMD_DDC_CALIBRATE_NIGHT_MIN,
+    CMD_DDC_DISABLED, CMD_DDC_PAUSE_1H, CMD_DETECT_LOCATION, CMD_EXIT, CMD_OPEN_CONFIG,
+    CMD_OPEN_LOG, CMD_REFRESH_ALL, CMD_RELOAD_CONFIG, CMD_ROOM_AUTO_RESET, CMD_ROOM_NEUTRAL,
+    CMD_ROOM_OFF, CMD_ROOM_SCHEDULE, CMD_ROOM_TOGGLE, CMD_ROOM_WARM, CMD_THEME_AUTO,
+    CMD_THEME_DARK, CMD_THEME_LIGHT, CMD_TOGGLE_AUTOSTART, TrayHandle, TrayMenuState,
+    format_tray_tooltip, open_file_in_shell, show_context_menu,
 };
 use super::{
     WM_APP_DDC_CALIBRATED, WM_APP_DDC_STATUS, WM_APP_LOCATION_READY, WM_APP_TRAY,
@@ -86,6 +88,8 @@ const TIMER_TOPOLOGY_DEBOUNCE_ID: usize = 3;
 const TIMER_GAMMA_RAMP_ID: usize = 4;
 const TIMER_FG_DEBOUNCE_ID: usize = 5;
 const TIMER_GAMMA_VERIFY_ID: usize = 6;
+
+const HOTKEY_ROOM_TOGGLE_ID: i32 = 1;
 
 const FG_DEBOUNCE_MS: u32 = 200;
 const GAMMA_VERIFY_INTERVAL_MS: u32 = 700;
@@ -126,22 +130,25 @@ enum WeatherCommand {
 
 struct WeatherWorkerHandle {
     tx: Sender<WeatherCommand>,
-    latest_sample: Arc<Mutex<Option<WeatherSample>>>,
+    latest_payload: Arc<Mutex<Option<CachedForecastPayload>>>,
     detected_location: Arc<Mutex<Option<GeoCoordinates>>>,
     cfg_snapshot: Arc<Mutex<Config>>,
+    done: Arc<std::sync::atomic::AtomicBool>,
     join: Option<JoinHandle<()>>,
 }
 
 impl WeatherWorkerHandle {
     fn spawn(initial_cfg: Config, hwnd_raw: isize) -> Result<Self, std::io::Error> {
         let (tx, rx) = mpsc::channel();
-        let latest_sample = Arc::new(Mutex::new(None));
+        let latest_payload = Arc::new(Mutex::new(None));
         let detected_location = Arc::new(Mutex::new(None));
         let cfg_snapshot = Arc::new(Mutex::new(initial_cfg));
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
-        let sample_bg = Arc::clone(&latest_sample);
+        let payload_bg = Arc::clone(&latest_payload);
         let loc_bg = Arc::clone(&detected_location);
         let cfg_bg = Arc::clone(&cfg_snapshot);
+        let done_bg = Arc::clone(&done);
 
         let join = thread::Builder::new()
             .name("weather-worker".to_string())
@@ -188,9 +195,11 @@ impl WeatherWorkerHandle {
                     if let Some((lat, lon, force)) = latest_fetch {
                         let cfg_copy = cfg_bg.lock().ok().map(|g| g.clone());
                         if let Some(cfg_val) = cfg_copy {
-                            let sample = provider.get_sample(lat, lon, Utc::now(), &cfg_val, force);
-                            if let Ok(mut guard) = sample_bg.lock() {
-                                *guard = sample;
+                            let payload = provider
+                                .refresh_payload(lat, lon, Utc::now(), &cfg_val, force)
+                                .map(|(p, _)| p);
+                            if let Ok(mut guard) = payload_bg.lock() {
+                                *guard = payload;
                             }
                             // SAFETY: Posting WM_APP_WEATHER_READY to our live message HWND.
                             unsafe {
@@ -199,13 +208,15 @@ impl WeatherWorkerHandle {
                         }
                     }
                 }
+                done_bg.store(true, Ordering::SeqCst);
             })?;
 
         Ok(Self {
             tx,
-            latest_sample,
+            latest_payload,
             detected_location,
             cfg_snapshot,
+            done,
             join: Some(join),
         })
     }
@@ -231,20 +242,42 @@ impl WeatherWorkerHandle {
         }
     }
 
-    fn snapshot_sample(&self) -> Option<WeatherSample> {
-        self.latest_sample.lock().ok().and_then(|g| g.clone())
+    /// Re-interpolates the cached 48h forecast bundle at live `now` in RAM (zero network I/O)
+    /// and enforces the 75-minute IMGW TTL on every evaluation tick.
+    fn live_sample(
+        &self,
+        lat: f64,
+        lon: f64,
+        now: chrono::DateTime<Utc>,
+        weather_enabled: bool,
+    ) -> Option<WeatherSample> {
+        if !weather_enabled {
+            return None;
+        }
+        self.latest_payload
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().and_then(|p| p.sample_at(lat, lon, now, true)))
     }
 
-    fn seed_sample(&self, sample: Option<WeatherSample>) {
-        if let Ok(mut guard) = self.latest_sample.lock() {
-            *guard = sample;
+    fn seed_payload(&self, payload: Option<CachedForecastPayload>) {
+        if let Ok(mut guard) = self.latest_payload.lock() {
+            *guard = payload;
         }
     }
 
     fn shutdown(&mut self) {
         let _ = self.tx.send(WeatherCommand::Shutdown);
         if let Some(h) = self.join.take() {
-            let _ = h.join();
+            // Wait up to 50 ms for an idle worker to exit cleanly; detach if blocked in WinHTTP
+            // so WM_ENDSESSION / installer upgrades are never stalled by an 8s network timeout.
+            let deadline = Instant::now() + Duration::from_millis(50);
+            while !self.done.load(Ordering::Relaxed) && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(5));
+            }
+            if self.done.load(Ordering::Relaxed) {
+                let _ = h.join();
+            }
         }
     }
 }
@@ -537,11 +570,13 @@ struct AppController {
     last_theme: Option<crate::engine::Theme>,
     last_gamma_report: GammaApplyReport,
     last_tooltip: String,
+    last_tray_room_mode: RoomLightMode,
     verify_rounds_left: u8,
     dev_notify: HDEVNOTIFY,
     power_notify: HPOWERNOTIFY,
     win_event_hook: HWINEVENTHOOK,
     wts_registered: bool,
+    hotkey_registered: bool,
     shutting_down: bool,
 }
 
@@ -562,9 +597,8 @@ impl AppController {
         let ddc_worker = DdcWorkerHandle::spawn(
             Win32DdcBackend::default,
             WorkerOptions {
-                probe_retries: 2,
-                retry_delay: Duration::from_millis(1000),
                 min_command_spacing: spacing,
+                ..WorkerOptions::default()
             },
             Box::new(move || {
                 // SAFETY: Posting WM_APP_DDC_STATUS to our live window handle.
@@ -584,24 +618,27 @@ impl AppController {
         let weather_worker = WeatherWorkerHandle::spawn(cfg.clone(), hwnd as isize)
             .map_err(|e| format!("Failed to spawn WeatherWorker: {e}"))?;
 
-        // Prime cached weather sample synchronously from disk (<1 ms, zero network I/O)
-        // so overcast startups do not briefly flash Light Mode.
+        // Prime cached 48h weather payload synchronously from disk (<1 ms, zero network I/O)
+        // so overcast startups do not briefly flash Light Mode and every tick interpolates live.
         if cfg.weather.enabled {
             let sync_provider = CachedWeatherProvider::with_default_cache(WinHttpClient);
-            let cached = sync_provider.load_cached_sample_sync(
+            let cached = sync_provider.load_cached_payload_sync(
                 cfg.location.latitude,
                 cfg.location.longitude,
-                Utc::now(),
                 &cfg,
             );
             if cached.is_some() {
-                weather_worker.seed_sample(cached);
+                weather_worker.seed_payload(cached);
             }
         }
 
         let mut engine = DecisionEngine::new();
+        let initial_os_theme = read_current_windows_theme(&cfg.theme);
+        if let Some(theme) = initial_os_theme {
+            engine.seed_initial_theme(theme);
+        }
         engine.last_active_room_preset = cfg.room_light.default_preset;
-        engine.set_room_light_mode(cfg.room_light.mode);
+        engine.set_room_light_mode_from_config(cfg.room_light.mode);
 
         let tray = TrayHandle::new(hwnd);
 
@@ -619,14 +656,16 @@ impl AppController {
             last_eval_wall: Instant::now(),
             last_weather_wall: Instant::now(),
             last_pause_reason: AutoPauseReason::None,
-            last_theme: None,
+            last_theme: initial_os_theme,
             last_gamma_report: GammaApplyReport::default(),
             last_tooltip: String::new(),
+            last_tray_room_mode: RoomLightMode::Off,
             verify_rounds_left: 0,
             dev_notify: std::ptr::null_mut(),
             power_notify: 0,
             win_event_hook: std::ptr::null_mut(),
             wts_registered: false,
+            hotkey_registered: false,
             shutting_down: false,
         };
 
@@ -680,6 +719,45 @@ impl AppController {
                 WINEVENT_OUTOFCONTEXT,
             )
         };
+
+        self.register_room_hotkey();
+    }
+
+    fn register_room_hotkey(&mut self) {
+        self.unregister_room_hotkey();
+        let spec = self.cfg.room_light.hotkey.trim();
+        if spec.is_empty() {
+            return;
+        }
+        let Some((mods, vk)) = parse_hotkey_spec(spec) else {
+            log::warn!(
+                "Invalid room_light.hotkey '{}'; global hotkey disabled",
+                spec
+            );
+            return;
+        };
+        // SAFETY: `self.hwnd` is valid and belongs to this thread.
+        let ok = unsafe { RegisterHotKey(self.hwnd, HOTKEY_ROOM_TOGGLE_ID, mods, vk) };
+        if ok != 0 {
+            self.hotkey_registered = true;
+            log::info!("Registered global Light Room Mode hotkey: {spec}");
+        } else {
+            log::warn!(
+                "Could not register global hotkey '{}' (already in use? err {})",
+                spec,
+                super::last_os_error()
+            );
+        }
+    }
+
+    fn unregister_room_hotkey(&mut self) {
+        if self.hotkey_registered {
+            // SAFETY: Unregisters hotkey owned by `self.hwnd`.
+            unsafe {
+                UnregisterHotKey(self.hwnd, HOTKEY_ROOM_TOGGLE_ID);
+            }
+            self.hotkey_registered = false;
+        }
     }
 
     fn start_timers(&self) {
@@ -731,7 +809,12 @@ impl AppController {
             self.cfg.location.latitude,
             self.cfg.location.longitude,
         );
-        let weather_sample = self.weather_worker.snapshot_sample();
+        let weather_sample = self.weather_worker.live_sample(
+            self.cfg.location.latitude,
+            self.cfg.location.longitude,
+            utc_now,
+            self.cfg.weather.enabled,
+        );
         let lux_est = estimate_lux(weather_sample.as_ref(), solar.elevation_deg);
         let pause_reason = check_auto_pause(&self.cfg);
         if pause_reason != self.last_pause_reason {
@@ -768,7 +851,7 @@ impl AppController {
                 self.ramp
                     .start(decision.target_kelvin, self.cfg.circadian.ramp_duration_ms);
                 if self.ramp.active {
-                    // SAFETY: Starts 33ms ramp timer only while actively transitioning.
+                    // SAFETY: Starts smooth ramp timer only while actively transitioning.
                     unsafe {
                         SetTimer(self.hwnd, TIMER_GAMMA_RAMP_ID, GAMMA_RAMP_STEP_MS, None);
                     }
@@ -793,9 +876,11 @@ impl AppController {
 
         let statuses = self.ddc_worker.snapshot_statuses();
         let tooltip = format_tray_tooltip(&decision, &statuses, self.gdi_clamped_kelvin());
-        if tooltip != self.last_tooltip {
-            self.tray.update_tooltip(&tooltip);
+        if tooltip != self.last_tooltip || decision.room_light_mode != self.last_tray_room_mode {
+            self.tray
+                .update_tooltip_and_icon(&tooltip, decision.room_light_mode);
             self.last_tooltip = tooltip;
+            self.last_tray_room_mode = decision.room_light_mode;
         }
 
         decision
@@ -809,8 +894,11 @@ impl AppController {
 
     fn apply_room_light_change(&mut self, mode: RoomLightMode, update_default_preset: bool) {
         self.engine.set_room_light_mode(mode);
-        if update_default_preset && mode.is_lit() {
+        if update_default_preset && mode.is_lit() && self.cfg.room_light.default_preset != mode {
             self.cfg.room_light.default_preset = mode;
+            if let Err(err) = save_config_at(&default_config_path(), &self.cfg) {
+                log::warn!("Failed saving room_light.default_preset: {err}");
+            }
         }
         let decision = self.evaluate_now(true);
         let targets = self.collect_ddc_targets(
@@ -940,9 +1028,10 @@ impl AppController {
         self.displays = new_displays;
         self.known_display_ids = new_ids;
 
-        // Immediately sync non-HDR displays to active Kelvin LUT without overwriting stored originals.
+        // Force a single clean gamma LUT sync across all active non-HDR displays and keep
+        // `last_gamma_report` + tooltip consistent.
+        self.engine.invalidate_applied_kelvin();
         let decision = self.evaluate_now(false);
-        self.last_gamma_report = apply_kelvin_to_displays(&self.displays, self.ramp.current_kelvin);
 
         // Immediately sync all monitors (including newly connected/woken ones) on DdcWorker.
         self.engine.clear_ddc_deadband_cache();
@@ -1056,6 +1145,30 @@ impl AppController {
                     self.cfg.room_light.auto_reset_at_dawn
                 );
             }
+            CMD_ROOM_SCHEDULE => {
+                self.cfg.room_light.schedule_enabled = !self.cfg.room_light.schedule_enabled;
+                if let Err(err) = save_config_at(&default_config_path(), &self.cfg) {
+                    log::warn!("Failed saving room_light.schedule_enabled: {err}");
+                }
+                self.engine
+                    .set_room_light_mode_from_config(self.engine.room_light_mode);
+                let decision = self.evaluate_now(true);
+                let targets = self.collect_ddc_targets(
+                    decision.global_brightness_pct,
+                    decision.brightness_factor,
+                    decision.ddc_active,
+                    true,
+                );
+                if !targets.is_empty() {
+                    self.ddc_worker.send(DdcCommand::SetTargets(targets));
+                }
+                log::info!(
+                    "Room light evening schedule ({}–{}) -> {}",
+                    self.cfg.room_light.schedule_start,
+                    self.cfg.room_light.schedule_end,
+                    self.cfg.room_light.schedule_enabled
+                );
+            }
             CMD_THEME_AUTO => {
                 self.engine.set_theme_override(ThemeMode::Auto);
                 self.dispatch_ddc_updates(false);
@@ -1111,7 +1224,13 @@ impl AppController {
             }
             CMD_DDC_CALIBRATE_CURRENT => {
                 log::info!("Reading current monitor brightness to calibrate Day Max (100%)");
-                self.ddc_worker.send(DdcCommand::ReadCurrentBrightness);
+                self.ddc_worker
+                    .send(DdcCommand::ReadCurrentBrightness(CalibrationKind::DayMax));
+            }
+            CMD_DDC_CALIBRATE_NIGHT_MIN => {
+                log::info!("Reading current monitor brightness to calibrate Night Min (0%)");
+                self.ddc_worker
+                    .send(DdcCommand::ReadCurrentBrightness(CalibrationKind::NightMin));
             }
             CMD_REFRESH_ALL => {
                 if self.cfg.weather.enabled {
@@ -1131,6 +1250,9 @@ impl AppController {
             CMD_OPEN_CONFIG => {
                 open_file_in_shell(&default_config_path());
             }
+            CMD_OPEN_LOG => {
+                open_file_in_shell(&default_log_path());
+            }
             CMD_RELOAD_CONFIG => {
                 let (new_cfg, err) = load_or_create_at(&default_config_path());
                 if let Some(msg) = err {
@@ -1138,10 +1260,12 @@ impl AppController {
                 } else {
                     set_log_level(parse_log_level(&new_cfg.general.log_level));
                     self.engine.last_active_room_preset = new_cfg.room_light.default_preset;
-                    self.engine.set_room_light_mode(new_cfg.room_light.mode);
+                    self.engine
+                        .set_room_light_mode_from_config(new_cfg.room_light.mode);
                     self.cfg = new_cfg;
                     self.last_theme = None;
                     self.weather_worker.update_config(&self.cfg);
+                    self.register_room_hotkey();
                     self.start_timers();
                     self.engine.clear_ddc_deadband_cache();
                     let decision = self.evaluate_now(true);
@@ -1182,7 +1306,7 @@ impl AppController {
         log::info!("Shutting down LumaSync; restoring original gamma LUTs");
 
         EVENT_HWND.store(0, Ordering::SeqCst);
-        // SAFETY: Cancels timers and unregisters all Win32 hooks/listeners owned by `self.hwnd`.
+        // SAFETY: Cancels timers first so no ramp/verify tick can overwrite restored LUTs.
         unsafe {
             KillTimer(self.hwnd, TIMER_EVAL_ID);
             KillTimer(self.hwnd, TIMER_WEATHER_ID);
@@ -1190,6 +1314,15 @@ impl AppController {
             KillTimer(self.hwnd, TIMER_GAMMA_RAMP_ID);
             KillTimer(self.hwnd, TIMER_FG_DEBOUNCE_ID);
             KillTimer(self.hwnd, TIMER_GAMMA_VERIFY_ID);
+        }
+
+        // Restore original gamma LUTs IMMEDIATELY (< 2 ms) before waiting on background threads
+        // so WM_ENDSESSION or installer upgrades never terminate the process with tinted screens.
+        restore_all_original_ramps();
+
+        self.unregister_room_hotkey();
+        // SAFETY: Unregisters all Win32 hooks/listeners owned by `self.hwnd`.
+        unsafe {
             if !self.win_event_hook.is_null() {
                 UnhookWinEvent(self.win_event_hook);
                 self.win_event_hook = std::ptr::null_mut();
@@ -1211,7 +1344,6 @@ impl AppController {
         self.tray.remove();
         self.ddc_worker.shutdown();
         self.weather_worker.shutdown();
-        restore_all_original_ramps();
     }
 }
 
@@ -1359,26 +1491,32 @@ unsafe extern "system" fn wnd_proc(
             0
         }
         WM_APP_DDC_CALIBRATED => {
-            let readings = app.ddc_worker.take_calibrated_readings();
-            if !readings.is_empty() {
+            if let Some((kind, readings)) = app.ddc_worker.take_calibrated_readings()
+                && !readings.is_empty()
+            {
                 for (id, friendly_name, current_pct) in readings {
-                    let max_b = current_pct.max(10);
-                    let min_b = (max_b / 5).clamp(5, max_b);
-                    log::info!(
-                        "Calibrated {} ({}) -> min={}%, day_max={}%",
-                        friendly_name,
-                        id,
-                        min_b,
-                        max_b
-                    );
-                    app.cfg.upsert_monitor_override(MonitorDdcOverride {
-                        id,
-                        friendly_name,
-                        enabled: true,
-                        min_brightness: min_b,
-                        max_brightness: max_b,
-                        offset: 0,
-                    });
+                    match kind {
+                        CalibrationKind::DayMax => {
+                            log::info!(
+                                "Calibrated Day Max for {} ({}) -> day_max={}%",
+                                friendly_name,
+                                id,
+                                current_pct.clamp(10, 100)
+                            );
+                            app.cfg
+                                .calibrate_monitor_day_max(id, friendly_name, current_pct);
+                        }
+                        CalibrationKind::NightMin => {
+                            log::info!(
+                                "Calibrated Night Min for {} ({}) -> night_min={}%",
+                                friendly_name,
+                                id,
+                                current_pct.min(95)
+                            );
+                            app.cfg
+                                .calibrate_monitor_night_min(id, friendly_name, current_pct);
+                        }
+                    }
                 }
                 app.cfg.sanitize();
                 if let Err(err) = save_config_at(&default_config_path(), &app.cfg) {
@@ -1386,6 +1524,12 @@ unsafe extern "system" fn wnd_proc(
                 }
                 app.engine.clear_ddc_deadband_cache();
                 app.dispatch_ddc_updates(true);
+            }
+            0
+        }
+        WM_HOTKEY => {
+            if wparam as i32 == HOTKEY_ROOM_TOGGLE_ID {
+                app.handle_tray_command(CMD_ROOM_TOGGLE);
             }
             0
         }
@@ -1410,22 +1554,34 @@ unsafe extern "system" fn wnd_proc(
                 } else {
                     app.cfg.room_light.default_preset
                 };
-                if let Some(cmd) = show_context_menu(
-                    hwnd,
-                    &decision,
-                    &loc_label,
-                    pause_label.as_deref(),
+                let schedule_label = format!(
+                    "{}–{}",
+                    app.cfg.room_light.schedule_start.trim(),
+                    app.cfg.room_light.schedule_end.trim()
+                );
+                let hotkey_label = app
+                    .hotkey_registered
+                    .then_some(app.cfg.room_light.hotkey.trim())
+                    .filter(|s| !s.is_empty());
+                let menu_state = TrayMenuState {
+                    decision: &decision,
+                    location_label: &loc_label,
+                    pause_reason: pause_label.as_deref(),
                     theme_mode,
-                    app.engine.room_light_mode,
+                    room_mode: app.engine.room_light_mode,
                     toggle_preset,
-                    app.cfg.room_light.auto_reset_at_dawn,
-                    app.engine.blue_light_mode,
-                    app.engine.ddc_mode,
-                    &statuses,
-                    autostart::is_enabled(),
-                    app.gdi_clamped_kelvin(),
-                    is_extended_gamma_range_enabled(),
-                ) {
+                    room_auto_reset: app.cfg.room_light.auto_reset_at_dawn,
+                    room_schedule_enabled: app.cfg.room_light.schedule_enabled,
+                    room_schedule_label: &schedule_label,
+                    room_hotkey_label: hotkey_label,
+                    blue_mode: app.engine.blue_light_mode,
+                    ddc_mode: app.engine.ddc_mode,
+                    ddc_statuses: &statuses,
+                    autostart_enabled: autostart::is_enabled(),
+                    gdi_clamped_kelvin: app.gdi_clamped_kelvin(),
+                    gdi_extended_range: is_extended_gamma_range_enabled(),
+                };
+                if let Some(cmd) = show_context_menu(hwnd, &menu_state) {
                     app.handle_tray_command(cmd);
                 }
             }
@@ -1459,11 +1615,11 @@ unsafe extern "system" fn wnd_proc(
                 log::info!("TaskbarCreated received; re-registering System Tray icon");
                 let decision = app.evaluate_now(false);
                 let statuses = app.ddc_worker.snapshot_statuses();
-                app.tray.readd_after_explorer_restart(&format_tray_tooltip(
-                    &decision,
-                    &statuses,
-                    app.gdi_clamped_kelvin(),
-                ));
+                app.tray.readd_after_explorer_restart(
+                    &format_tray_tooltip(&decision, &statuses, app.gdi_clamped_kelvin()),
+                    decision.room_light_mode,
+                );
+                app.last_tray_room_mode = decision.room_light_mode;
                 0
             } else {
                 unsafe { DefWindowProcW(hwnd, other, wparam, lparam) }

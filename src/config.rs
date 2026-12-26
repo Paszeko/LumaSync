@@ -74,6 +74,8 @@ neutral_theme = "force_light"          # keep_auto | force_dark | force_light
 [pause]
 pause_on_fullscreen = true             # Pause filter on fullscreen/D3D/borderless apps
 pause_on_game_paths = true             # Pause when active window runs from Steam/Epic/GOG/Riot/Xbox etc.
+per_monitor = true                     # Isolate game/fullscreen/excluded pause to that monitor only
+unpause_delay_secs = 8                 # Hold pause across brief alt-tabs / second-monitor clicks (0-120s)
 boost_ddc_on_pause = true              # Lift DDC brightness to game_brightness_factor during games/fullscreen
 game_kelvin = 5600                     # Evening game color temp (5500-5800K: natural colors, lower melanopic blue)
 game_brightness_factor = 0.65          # Dark-room game brightness (~65% of monitor min..max range, ~70-85 nits)
@@ -171,6 +173,12 @@ pub struct CircadianConfig {
     pub golden_hour_elevation_deg: f64,
     pub ramp_duration_ms: u32,
     pub min_kelvin_delta: u32,
+    #[serde(default, skip_serializing)]
+    pub(crate) room_light_enabled: Option<bool>,
+    #[serde(default, skip_serializing)]
+    pub(crate) room_light_start: Option<String>,
+    #[serde(default, skip_serializing)]
+    pub(crate) room_light_end: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -243,6 +251,8 @@ pub struct RoomLightConfig {
 pub struct PauseConfig {
     pub pause_on_fullscreen: bool,
     pub pause_on_game_paths: bool,
+    pub per_monitor: bool,
+    pub unpause_delay_secs: u32,
     pub boost_ddc_on_pause: bool,
     pub game_kelvin: u32,
     pub game_brightness_factor: f64,
@@ -336,6 +346,9 @@ impl Default for CircadianConfig {
             golden_hour_elevation_deg: 6.0,
             ramp_duration_ms: 3000,
             min_kelvin_delta: 30,
+            room_light_enabled: None,
+            room_light_start: None,
+            room_light_end: None,
         }
     }
 }
@@ -371,6 +384,8 @@ impl Default for PauseConfig {
         Self {
             pause_on_fullscreen: true,
             pause_on_game_paths: true,
+            per_monitor: true,
+            unpause_delay_secs: 8,
             boost_ddc_on_pause: true,
             game_kelvin: 5600,
             game_brightness_factor: 0.65,
@@ -530,12 +545,18 @@ impl Config {
                 .clamp(0.20, self.room_light.neutral_brightness_factor);
         }
 
+        self.pause.unpause_delay_secs = self.pause.unpause_delay_secs.min(120);
         self.pause.game_kelvin = self.pause.game_kelvin.clamp(3500, 6500);
         if !self.pause.game_brightness_factor.is_finite() {
             self.pause.game_brightness_factor = 0.65;
         } else {
             self.pause.game_brightness_factor = self.pause.game_brightness_factor.clamp(0.0, 1.0);
         }
+
+        // Clear transient deserialization-only legacy fields so PartialEq matches Config::default().
+        self.circadian.room_light_enabled = None;
+        self.circadian.room_light_start = None;
+        self.circadian.room_light_end = None;
 
         self.ddc.sunny_brightness = self.ddc.sunny_brightness.min(100);
         self.ddc.overcast_brightness = self
@@ -553,6 +574,25 @@ impl Config {
             m.min_brightness = m.min_brightness.min(100);
             m.max_brightness = m.max_brightness.clamp(m.min_brightness, 100);
             m.offset = m.offset.clamp(-50, 50);
+        }
+    }
+
+    fn migrate_legacy_fields(&mut self, has_room_light_section: bool) {
+        if has_room_light_section {
+            return;
+        }
+        if self.circadian.room_light_enabled == Some(true) {
+            self.room_light.schedule_enabled = true;
+        }
+        if let Some(ref s) = self.circadian.room_light_start
+            && parse_hhmm(s).is_some()
+        {
+            self.room_light.schedule_start = s.trim().to_string();
+        }
+        if let Some(ref e) = self.circadian.room_light_end
+            && parse_hhmm(e).is_some()
+        {
+            self.room_light.schedule_end = e.trim().to_string();
         }
     }
 
@@ -874,6 +914,7 @@ pub fn load_or_create_at(path: &Path) -> (Config, Option<String>) {
     match fs::read_to_string(path) {
         Ok(content) => match toml::from_str::<Config>(&content) {
             Ok(mut cfg) => {
+                cfg.migrate_legacy_fields(content.contains("[room_light]"));
                 cfg.sanitize();
                 (cfg, None)
             }
@@ -1104,5 +1145,53 @@ mod tests {
         assert_eq!(cfg.ddc.monitors[0].min_brightness, 7);
         assert_eq!(cfg.ddc.monitors[0].max_brightness, 25);
         assert_eq!(cfg.ddc.monitors[0].offset, 3);
+    }
+
+    #[test]
+    fn legacy_circadian_room_light_keys_migrate_only_without_room_light_section() {
+        let dir = temp_config_path("legacy_migrate");
+        let _ = fs::remove_dir_all(dir.parent().unwrap());
+        fs::create_dir_all(dir.parent().unwrap()).unwrap();
+
+        let legacy_toml = r#"
+[circadian]
+enabled = true
+room_light_enabled = true
+room_light_kelvin = 2700
+room_light_start = "17:00"
+room_light_end = "23:00"
+
+[pause]
+unpause_delay_secs = 999
+"#;
+        fs::write(&dir, legacy_toml).unwrap();
+        let (cfg, err) = load_or_create_at(&dir);
+        assert!(err.is_none());
+        assert!(cfg.room_light.schedule_enabled);
+        assert_eq!(cfg.room_light.schedule_start, "17:00");
+        assert_eq!(cfg.room_light.schedule_end, "23:00");
+        assert_eq!(cfg.pause.unpause_delay_secs, 120);
+        assert!(cfg.pause.per_monitor);
+
+        // When explicit [room_light] section exists, legacy [circadian] keys must NOT override it.
+        let explicit_toml = r#"
+[circadian]
+room_light_enabled = true
+room_light_start = "17:00"
+room_light_end = "23:00"
+
+[room_light]
+schedule_enabled = false
+schedule_start = "19:00"
+schedule_end = "22:30"
+"#;
+        fs::write(&dir, explicit_toml).unwrap();
+        let (cfg2, err2) = load_or_create_at(&dir);
+        assert!(err2.is_none());
+        assert!(!cfg2.room_light.schedule_enabled);
+        assert_eq!(cfg2.room_light.schedule_start, "19:00");
+        assert_eq!(cfg2.room_light.schedule_end, "22:30");
+
+        let _ = fs::remove_dir_all(dir.parent().unwrap());
     }
 }

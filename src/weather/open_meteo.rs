@@ -16,12 +16,7 @@ const GEOLOCATION_TIMEOUT_MS: u32 = 5_000;
 pub struct HourlyForecast {
     pub time_utc: DateTime<Utc>,
     pub shortwave_radiation_wm2: f64,
-    pub direct_radiation_wm2: f64,
-    pub diffuse_radiation_wm2: f64,
-    pub cloud_cover_pct: f64,
     pub cloud_cover_low_pct: f64,
-    pub cloud_cover_mid_pct: f64,
-    pub cloud_cover_high_pct: f64,
     pub visibility_m: f64,
     pub weather_code: u16,
 }
@@ -35,19 +30,11 @@ struct OpenMeteoResponse {
 struct OpenMeteoHourly {
     time: Vec<String>,
     #[serde(default)]
+    shortwave_radiation_instant: Vec<Option<f64>>,
+    #[serde(default)]
     shortwave_radiation: Vec<Option<f64>>,
     #[serde(default)]
-    direct_radiation: Vec<Option<f64>>,
-    #[serde(default)]
-    diffuse_radiation: Vec<Option<f64>>,
-    #[serde(default)]
-    cloud_cover: Vec<Option<f64>>,
-    #[serde(default)]
     cloud_cover_low: Vec<Option<f64>>,
-    #[serde(default)]
-    cloud_cover_mid: Vec<Option<f64>>,
-    #[serde(default)]
-    cloud_cover_high: Vec<Option<f64>>,
     #[serde(default)]
     visibility: Vec<Option<f64>>,
     #[serde(default)]
@@ -78,11 +65,12 @@ struct IpApiResponse {
 }
 
 /// Builds the keyless Open-Meteo 48-hour forecast URL in UTC (`timezone=GMT`).
+/// Uses `shortwave_radiation_instant` so radiation aligns exactly with `HH:00`
+/// (eliminating the 30-minute backward-average phase lag of `shortwave_radiation`).
 pub fn build_forecast_url(lat: f64, lon: f64) -> String {
     format!(
         "https://api.open-meteo.com/v1/forecast?latitude={lat:.4}&longitude={lon:.4}\
-        &hourly=shortwave_radiation,direct_radiation,diffuse_radiation,\
-        cloud_cover,cloud_cover_low,cloud_cover_mid,cloud_cover_high,visibility,weather_code\
+        &hourly=shortwave_radiation_instant,cloud_cover_low,visibility,weather_code\
         &forecast_days=2&timezone=GMT"
     )
 }
@@ -115,17 +103,19 @@ pub fn parse_forecast_json(json_str: &str) -> Result<Vec<HourlyForecast>, String
         let get_f = |v: &[Option<f64>], default: f64| -> f64 {
             v.get(idx).and_then(|x| *x).unwrap_or(default)
         };
+        let shortwave_radiation_wm2 = h
+            .shortwave_radiation_instant
+            .get(idx)
+            .and_then(|x| *x)
+            .or_else(|| h.shortwave_radiation.get(idx).and_then(|x| *x))
+            .unwrap_or(0.0)
+            .max(0.0);
         let weather_code = h.weather_code.get(idx).and_then(|x| *x).unwrap_or(0);
 
         out.push(HourlyForecast {
             time_utc,
-            shortwave_radiation_wm2: get_f(&h.shortwave_radiation, 0.0).max(0.0),
-            direct_radiation_wm2: get_f(&h.direct_radiation, 0.0).max(0.0),
-            diffuse_radiation_wm2: get_f(&h.diffuse_radiation, 0.0).max(0.0),
-            cloud_cover_pct: get_f(&h.cloud_cover, 0.0).clamp(0.0, 100.0),
+            shortwave_radiation_wm2,
             cloud_cover_low_pct: get_f(&h.cloud_cover_low, 0.0).clamp(0.0, 100.0),
-            cloud_cover_mid_pct: get_f(&h.cloud_cover_mid, 0.0).clamp(0.0, 100.0),
-            cloud_cover_high_pct: get_f(&h.cloud_cover_high, 0.0).clamp(0.0, 100.0),
             visibility_m: get_f(&h.visibility, 20_000.0).max(0.0),
             weather_code,
         });

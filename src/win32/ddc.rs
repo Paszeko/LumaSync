@@ -231,6 +231,8 @@ pub enum DdcCommand {
     },
     /// Coalesced brightness target updates keyed by `stable_id`.
     SetTargets(HashMap<String, u8>),
+    /// Retries any supported display whose last requested target failed transiently.
+    RetryPending,
     /// Re-reads current VCP 0x10 brightness from all supported displays for calibration.
     ReadCurrentBrightness(CalibrationKind),
     Shutdown,
@@ -272,6 +274,7 @@ struct DisplayRuntime {
     status: DdcStatus,
     last_io: Option<Instant>,
     consecutive_write_failures: u8,
+    desired_percent: Option<u8>,
 }
 
 type CalibratedBatch = (CalibrationKind, Vec<(String, String, u8)>);
@@ -280,6 +283,7 @@ type CalibratedBatch = (CalibrationKind, Vec<(String, String, u8)>);
 pub struct DdcWorkerHandle {
     tx: Sender<DdcCommand>,
     stop_flag: Arc<AtomicBool>,
+    pending_retries: Arc<AtomicBool>,
     statuses: Arc<Mutex<HashMap<String, DisplayDdcSnapshot>>>,
     calibrated_readings: Arc<Mutex<Option<CalibratedBatch>>>,
     join: Option<JoinHandle<()>>,
@@ -298,9 +302,11 @@ impl DdcWorkerHandle {
     {
         let (tx, rx) = mpsc::channel();
         let stop_flag = Arc::new(AtomicBool::new(false));
+        let pending_retries = Arc::new(AtomicBool::new(false));
         let statuses = Arc::new(Mutex::new(HashMap::new()));
         let calibrated_readings = Arc::new(Mutex::new(None));
         let stop_bg = Arc::clone(&stop_flag);
+        let pending_bg = Arc::clone(&pending_retries);
         let statuses_bg = Arc::clone(&statuses);
         let cal_bg = Arc::clone(&calibrated_readings);
 
@@ -312,6 +318,7 @@ impl DdcWorkerHandle {
                     backend,
                     rx,
                     stop_bg,
+                    pending_bg,
                     statuses_bg,
                     cal_bg,
                     opts,
@@ -323,6 +330,7 @@ impl DdcWorkerHandle {
         Ok(Self {
             tx,
             stop_flag,
+            pending_retries,
             statuses,
             calibrated_readings,
             join: Some(join),
@@ -331,6 +339,10 @@ impl DdcWorkerHandle {
 
     pub fn send(&self, cmd: DdcCommand) {
         let _ = self.tx.send(cmd);
+    }
+
+    pub fn has_pending_retries(&self) -> bool {
+        self.pending_retries.load(Ordering::Relaxed)
     }
 
     pub fn snapshot_statuses(&self) -> Vec<(String, DisplayDdcSnapshot)> {
@@ -385,11 +397,32 @@ fn interruptible_sleep(duration: Duration, stop_flag: &AtomicBool) -> bool {
     }
 }
 
+fn collect_pending_retries(displays: &HashMap<String, DisplayRuntime>) -> HashMap<String, u8> {
+    let mut map = HashMap::new();
+    for (id, rt) in displays {
+        if let (DdcStatus::Supported { last_percent, .. }, Some(desired)) =
+            (rt.status, rt.desired_percent)
+            && desired != last_percent
+        {
+            map.insert(id.clone(), desired);
+        }
+    }
+    map
+}
+
+fn update_pending_flag(displays: &HashMap<String, DisplayRuntime>, pending_flag: &AtomicBool) {
+    let has_any = displays
+        .values()
+        .any(|rt| matches!(rt.status, DdcStatus::Supported { .. }) && rt.desired_percent.is_some());
+    pending_flag.store(has_any, Ordering::Release);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_worker_loop<B: BrightnessBackend>(
     mut backend: B,
     rx: Receiver<DdcCommand>,
     stop_flag: Arc<AtomicBool>,
+    pending_flag: Arc<AtomicBool>,
     shared_statuses: Arc<Mutex<HashMap<String, DisplayDdcSnapshot>>>,
     shared_calibrated: Arc<Mutex<Option<CalibratedBatch>>>,
     opts: WorkerOptions,
@@ -406,12 +439,14 @@ fn run_worker_loop<B: BrightnessBackend>(
         // Coalesce queued messages so stale brightness targets are superseded immediately.
         let mut pending_reconfig: Option<(Vec<DisplayInfo>, HashMap<String, u8>)> = None;
         let mut pending_targets: HashMap<String, u8> = HashMap::new();
+        let mut retry_pending = false;
         let mut read_calibration: Option<CalibrationKind> = None;
         let mut should_shutdown = false;
 
         let mut ingest = |cmd: DdcCommand| match cmd {
             DdcCommand::Shutdown => should_shutdown = true,
             DdcCommand::ReadCurrentBrightness(kind) => read_calibration = Some(kind),
+            DdcCommand::RetryPending => retry_pending = true,
             DdcCommand::Reconfigure {
                 displays: new_list,
                 targets_pct,
@@ -450,6 +485,7 @@ fn run_worker_loop<B: BrightnessBackend>(
             if stop_flag.load(Ordering::Relaxed) {
                 break;
             }
+            update_pending_flag(&displays, &pending_flag);
             sync_shared_statuses(&displays, &shared_statuses);
             on_status_change();
             continue;
@@ -463,9 +499,16 @@ fn run_worker_loop<B: BrightnessBackend>(
             if let Ok(mut guard) = shared_calibrated.lock() {
                 *guard = Some((kind, readings));
             }
+            update_pending_flag(&displays, &pending_flag);
             sync_shared_statuses(&displays, &shared_statuses);
             on_calibrated();
             continue;
+        }
+
+        if retry_pending {
+            for (id, desired) in collect_pending_retries(&displays) {
+                pending_targets.entry(id).or_insert(desired);
+            }
         }
 
         if !pending_targets.is_empty() {
@@ -480,10 +523,13 @@ fn run_worker_loop<B: BrightnessBackend>(
             if stop_flag.load(Ordering::Relaxed) {
                 break;
             }
+            update_pending_flag(&displays, &pending_flag);
             if changed {
                 sync_shared_statuses(&displays, &shared_statuses);
                 on_status_change();
             }
+        } else {
+            update_pending_flag(&displays, &pending_flag);
         }
     }
 
@@ -610,9 +656,11 @@ fn handle_reconfigure<B: BrightnessBackend>(
                 status: DdcStatus::Probing,
                 last_io: None,
                 consecutive_write_failures: 0,
+                desired_percent: None,
             });
         entry.info = info.clone();
         entry.consecutive_write_failures = 0;
+        entry.desired_percent = None;
 
         // Always re-drop and re-probe on Reconfigure (e.g., wake from sleep or input switch).
         backend.drop_display(&id);
@@ -662,6 +710,7 @@ fn handle_reconfigure<B: BrightnessBackend>(
                 entry.last_io = Some(Instant::now());
 
                 if let Some(&target_pct) = targets_pct.get(&id) {
+                    entry.desired_percent = Some(target_pct);
                     if enforce_spacing(entry.last_io, spacing, stop_flag) {
                         return;
                     }
@@ -678,6 +727,7 @@ fn handle_reconfigure<B: BrightnessBackend>(
                             last_percent = target_pct;
                             entry.last_io = Some(Instant::now());
                             entry.consecutive_write_failures = 0;
+                            entry.desired_percent = None;
                             entry.status = DdcStatus::Supported {
                                 current_vcp: scaled,
                                 max_vcp,
@@ -685,9 +735,11 @@ fn handle_reconfigure<B: BrightnessBackend>(
                             };
                         }
                         Err(DdcError::HdrLocked) => {
+                            entry.desired_percent = None;
                             entry.status = DdcStatus::HdrLocked;
                         }
                         Err(DdcError::Disconnected) => {
+                            entry.desired_percent = None;
                             backend.drop_display(&id);
                             entry.status = DdcStatus::Unsupported;
                         }
@@ -744,10 +796,12 @@ fn apply_targets<B: BrightnessBackend>(
             continue;
         };
         let DdcStatus::Supported { max_vcp, .. } = rt.status else {
+            rt.desired_percent = None;
             // Permanently skip Unsupported / HdrLocked until next Reconfigure.
             continue;
         };
 
+        rt.desired_percent = Some(pct);
         if enforce_spacing(rt.last_io, spacing, stop_flag) {
             break;
         }
@@ -763,6 +817,7 @@ fn apply_targets<B: BrightnessBackend>(
             Ok(()) => {
                 rt.last_io = Some(Instant::now());
                 rt.consecutive_write_failures = 0;
+                rt.desired_percent = None;
                 rt.status = DdcStatus::Supported {
                     current_vcp: scaled,
                     max_vcp,
@@ -771,6 +826,7 @@ fn apply_targets<B: BrightnessBackend>(
                 any_status_changed = true;
             }
             Err(DdcError::HdrLocked) => {
+                rt.desired_percent = None;
                 rt.status = DdcStatus::HdrLocked;
                 any_status_changed = true;
             }
@@ -779,6 +835,7 @@ fn apply_targets<B: BrightnessBackend>(
                     "Monitor {} disconnected during DDC write; dropping handle",
                     rt.info.friendly_name
                 );
+                rt.desired_percent = None;
                 backend.drop_display(id);
                 rt.status = DdcStatus::Unsupported;
                 any_status_changed = true;
@@ -793,6 +850,7 @@ fn apply_targets<B: BrightnessBackend>(
                         rt.consecutive_write_failures,
                         err
                     );
+                    rt.desired_percent = None;
                     backend.drop_display(id);
                     rt.status = DdcStatus::Unsupported;
                     any_status_changed = true;
@@ -905,6 +963,8 @@ mod tests {
             friendly_name: name.to_string(),
             gdi_device_name: format!("\\\\.\\{id}"),
             hmonitor_raw: 1,
+            monitor_rect: (0, 0, 1920, 1080),
+            work_rect: (0, 0, 1920, 1040),
             is_hdr,
         }
     }
@@ -1159,5 +1219,64 @@ mod tests {
         assert_eq!(snap3["mon-dead"].status, DdcStatus::Unsupported);
         let st = state.lock().unwrap();
         assert!(st.written.contains(&("mon-glitch".to_string(), 15)));
+    }
+
+    #[test]
+    fn retry_pending_recovers_failed_target_without_new_value() {
+        let state = Arc::new(Mutex::new(MockState::default()));
+        {
+            let mut st = state.lock().unwrap();
+            st.max_vcp.insert("mon-retry-later".to_string(), 100);
+        }
+
+        let state_for_worker = Arc::clone(&state);
+        let mut worker = DdcWorkerHandle::spawn(
+            move || MockBrightnessBackend {
+                state: state_for_worker,
+            },
+            fast_opts(),
+            Box::new(|| {}),
+            Box::new(|| {}),
+        )
+        .unwrap();
+
+        worker.send(DdcCommand::Reconfigure {
+            displays: vec![disp("mon-retry-later", "LG HDR 4K", false)],
+            targets_pct: HashMap::new(),
+        });
+        thread::sleep(Duration::from_millis(80));
+
+        // Fail all 3 attempts in Cycle 1 (write_retries = 2 -> 3 attempts).
+        {
+            let mut st = state.lock().unwrap();
+            st.fail_write_remaining
+                .insert("mon-retry-later".to_string(), 3);
+        }
+
+        let mut target = HashMap::new();
+        target.insert("mon-retry-later".to_string(), 15);
+        worker.send(DdcCommand::SetTargets(target));
+        thread::sleep(Duration::from_millis(120));
+
+        assert!(worker.has_pending_retries());
+
+        // Now send RetryPending without resending 15%: worker must finish writing 15% and clear flag.
+        worker.send(DdcCommand::RetryPending);
+        thread::sleep(Duration::from_millis(120));
+
+        assert!(!worker.has_pending_retries());
+        let snap: HashMap<String, DisplayDdcSnapshot> =
+            worker.snapshot_statuses().into_iter().collect();
+        assert!(matches!(
+            snap["mon-retry-later"].status,
+            DdcStatus::Supported {
+                last_percent: 15,
+                ..
+            }
+        ));
+
+        worker.shutdown();
+        let st = state.lock().unwrap();
+        assert!(st.written.contains(&("mon-retry-later".to_string(), 15)));
     }
 }

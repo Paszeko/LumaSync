@@ -6,6 +6,7 @@ use std::fmt;
 
 /// Upper bound on downloaded HTTP response size (4 MiB) to protect RAM budget.
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+const USER_AGENT: &str = concat!("LumaSync/", env!("CARGO_PKG_VERSION"));
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -55,7 +56,7 @@ mod win_impl {
         WinHttpSendRequest, WinHttpSetTimeouts,
     };
 
-    use super::{HttpClient, HttpError, MAX_RESPONSE_BYTES};
+    use super::{HttpClient, HttpError, MAX_RESPONSE_BYTES, USER_AGENT};
 
     struct WinHttpHandle(*mut c_void);
 
@@ -122,7 +123,7 @@ mod win_impl {
                 format!("{path_part}{extra_part}")
             };
 
-            let agent = to_wide_null("LumaSync/0.3.1");
+            let agent = to_wide_null(USER_AGENT);
             // SAFETY: Valid null-terminated user-agent string.
             let session_raw = unsafe {
                 WinHttpOpen(
@@ -289,7 +290,7 @@ pub use win_impl::WinHttpClient;
 mod unix_impl {
     use std::process::Command;
 
-    use super::{HttpClient, HttpError, MAX_RESPONSE_BYTES};
+    use super::{HttpClient, HttpError, MAX_RESPONSE_BYTES, USER_AGENT};
 
     /// Zero-dependency Unix HTTP client using OS `curl` (with `wget` fallback).
     #[derive(Debug, Default, Clone, Copy)]
@@ -300,7 +301,7 @@ mod unix_impl {
             let secs = timeout_ms.div_ceil(1000).clamp(2, 60).to_string();
 
             let curl_res = Command::new("curl")
-                .args(["-fsSL", "--max-time", &secs, "-A", "LumaSync/0.3.1", url])
+                .args(["-fsSL", "--max-time", &secs, "-A", USER_AGENT, url])
                 .output();
 
             let output = match curl_res {

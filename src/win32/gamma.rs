@@ -62,9 +62,17 @@ impl Default for GammaRamp {
     }
 }
 
-/// Process-wide store of original calibration LUTs keyed by `gdi_device_name` (`\\.\DISPLAYx`),
+/// Stored baseline calibration LUT paired with the display's latest GDI device name
+/// (updated if Windows swaps `\\.\DISPLAYx` indices after sleep/wake).
+#[derive(Debug, Clone)]
+struct StoredOriginalRamp {
+    gdi_device_name: String,
+    ramp: GammaRamp,
+}
+
+/// Process-wide store of original calibration LUTs keyed by `display.stable_id`,
 /// used for guaranteed restoration on normal exit, `WM_ENDSESSION`, and `std::panic::set_hook`.
-static ORIGINAL_RAMPS: OnceLock<Mutex<HashMap<String, GammaRamp>>> = OnceLock::new();
+static ORIGINAL_RAMPS: OnceLock<Mutex<HashMap<String, StoredOriginalRamp>>> = OnceLock::new();
 static GAMMA_WARNED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 static EXPECTED_RAMPS: OnceLock<Mutex<HashMap<String, GammaRamp>>> = OnceLock::new();
 
@@ -92,8 +100,8 @@ fn ramps_close(a: &GammaRamp, b: &GammaRamp) -> bool {
 }
 
 /// Cheap drift check: games and the lock screen often overwrite the gamma ramp after we set it.
-/// Compares the live ramp against the last ramp we applied and re-applies it if it differs.
-/// Returns the number of displays that had to be re-applied.
+/// Compares the live ramp against the last ramp we applied (keyed by `stable_id`) and re-applies
+/// it if it differs. Returns the number of displays that had to be re-applied.
 pub fn reapply_if_drifted(displays: &[DisplayInfo]) -> usize {
     let mut fixed = 0;
     for d in displays {
@@ -103,7 +111,7 @@ pub fn reapply_if_drifted(displays: &[DisplayInfo]) -> usize {
         let expected = expected_ramps()
             .lock()
             .ok()
-            .and_then(|g| g.get(&d.gdi_device_name).cloned());
+            .and_then(|g| g.get(&d.stable_id).cloned());
         let Some(expected) = expected else {
             continue;
         };
@@ -128,7 +136,7 @@ pub fn reapply_if_drifted(displays: &[DisplayInfo]) -> usize {
     fixed
 }
 
-fn original_ramps() -> &'static Mutex<HashMap<String, GammaRamp>> {
+fn original_ramps() -> &'static Mutex<HashMap<String, StoredOriginalRamp>> {
     ORIGINAL_RAMPS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -234,21 +242,24 @@ fn create_display_dc(gdi_device_name: &str) -> Option<DcGuard> {
     }
 }
 
-/// Captures the original calibration LUT for `gdi_device_name` ONLY if not yet stored.
-/// Never overwrites an existing captured original LUT on topology refresh or wake.
-pub fn capture_original_if_new(gdi_device_name: &str) {
-    let Ok(guard) = original_ramps().lock() else {
-        return;
-    };
-    if guard.contains_key(gdi_device_name) {
+/// Captures the original calibration LUT for `display.stable_id` ONLY if not yet stored.
+/// Never overwrites an existing captured original LUT on topology refresh or wake; only updates
+/// its latest `gdi_device_name` mapping if Windows reassigned `\\.\DISPLAYx` indices.
+pub fn capture_original_if_new(display: &DisplayInfo) {
+    if let Ok(mut guard) = original_ramps().lock()
+        && let Some(existing) = guard.get_mut(&display.stable_id)
+    {
+        if existing.gdi_device_name != display.gdi_device_name {
+            existing.gdi_device_name = display.gdi_device_name.clone();
+        }
         return;
     }
-    drop(guard);
 
-    let Some(dc) = create_display_dc(gdi_device_name) else {
+    let Some(dc) = create_display_dc(&display.gdi_device_name) else {
         log::warn!(
-            "CreateDCW failed for {} while capturing LUT (err {})",
-            gdi_device_name,
+            "CreateDCW failed for {} ({}) while capturing LUT (err {})",
+            display.friendly_name,
+            display.gdi_device_name,
             last_os_error()
         );
         return;
@@ -259,30 +270,42 @@ pub fn capture_original_if_new(gdi_device_name: &str) {
     let ok = unsafe { GetDeviceGammaRamp(dc.0, (&mut ramp as *mut GammaRamp).cast::<c_void>()) };
     if ok == 0 {
         log::warn!(
-            "GetDeviceGammaRamp failed for {} (err {}); using linear baseline",
-            gdi_device_name,
+            "GetDeviceGammaRamp failed for {} ({}, err {}); using linear baseline",
+            display.friendly_name,
+            display.gdi_device_name,
             last_os_error()
         );
         ramp = GammaRamp::default();
     } else if looks_tinted(&ramp) {
         log::warn!(
-            "Captured LUT for {gdi_device_name} looks tinted (leftover filter?); using linear baseline"
+            "Captured LUT for {} ({}) looks tinted (leftover filter?); using linear baseline",
+            display.friendly_name,
+            display.gdi_device_name
         );
         ramp = GammaRamp::default();
     }
 
     if let Ok(mut guard) = original_ramps().lock() {
-        guard.entry(gdi_device_name.to_string()).or_insert(ramp);
+        guard
+            .entry(display.stable_id.clone())
+            .or_insert_with(|| StoredOriginalRamp {
+                gdi_device_name: display.gdi_device_name.clone(),
+                ramp,
+            });
     }
 }
 
-/// Applies `kelvin` across all active displays, bypassing any HDR-enabled display.
-/// On stock Windows GDI rejection (`GdiICMGammaRange` unset), falls back strictly along the
-/// Planckian locus (`3300K`) instead of clamping only the blue channel (which causes a pink cast).
-pub fn apply_kelvin_to_displays(displays: &[DisplayInfo], kelvin: u32) -> GammaApplyReport {
-    let mult = kelvin_to_rgb(kelvin);
+/// Applies per-display Kelvin targets across all active SDR displays, bypassing HDR displays.
+/// When `gdi_extended_range` is `false` and `requested_k < GDI_SAFE_MIN_KELVIN`, directly applies
+/// the Planckian `3300K` fallback in a single `SetDeviceGammaRamp` call (avoiding rejected kernel calls).
+pub fn apply_per_display_kelvin(
+    displays: &[DisplayInfo],
+    targets_by_id: &HashMap<String, u32>,
+    default_kelvin: u32,
+    gdi_extended_range: bool,
+) -> GammaApplyReport {
     let mut report = GammaApplyReport {
-        applied_kelvin: kelvin,
+        applied_kelvin: default_kelvin,
         gdi_clamped: false,
     };
 
@@ -294,37 +317,51 @@ pub fn apply_kelvin_to_displays(displays: &[DisplayInfo], kelvin: u32) -> GammaA
             );
             continue;
         }
-        capture_original_if_new(&d.gdi_device_name);
+        capture_original_if_new(d);
 
         let base = original_ramps()
             .lock()
             .ok()
-            .and_then(|g| g.get(&d.gdi_device_name).cloned())
+            .and_then(|g| g.get(&d.stable_id).map(|e| e.ramp.clone()))
             .unwrap_or_default();
 
         let Some(dc) = create_display_dc(&d.gdi_device_name) else {
             log::warn!(
-                "CreateDCW failed applying gamma to {} (err {})",
+                "CreateDCW failed applying gamma to {} ({}, err {})",
+                d.friendly_name,
                 d.gdi_device_name,
                 last_os_error()
             );
             continue;
         };
 
-        let target = multiply_ramp(&base, mult);
+        let kelvin = targets_by_id
+            .get(&d.stable_id)
+            .copied()
+            .unwrap_or(default_kelvin);
+
+        let (initial_k, initial_mult, pre_clamped) =
+            if !gdi_extended_range && kelvin < crate::color::GDI_SAFE_MIN_KELVIN {
+                let (safe_k, safe_mult) = gdi_safe_kelvin_rgb(kelvin);
+                (safe_k, safe_mult, true)
+            } else {
+                (kelvin, kelvin_to_rgb(kelvin), false)
+            };
+
+        let target = multiply_ramp(&base, initial_mult);
         // SAFETY: `dc.0` is a valid display DC and `target` is `#[repr(C)]` `WORD[3][256]`.
         let mut ok =
             unsafe { SetDeviceGammaRamp(dc.0, (&target as *const GammaRamp).cast::<c_void>()) };
         let mut applied = target;
-        let mut used_fallback = false;
-        let mut safe_k = kelvin;
+        let mut used_fallback = pre_clamped;
+        let mut safe_k = initial_k;
 
         if ok == 0 {
             // Stock Windows GDI rejects ramps with channel multipliers < 0.50 unless
-            // `GdiICMGammaRange=256` is configured; fall back to the warmest Planckian GDI-safe Kelvin.
+            // `GdiICMGammaRange=256` is configured and active; fall back strictly along the Planckian locus.
             let (planck_k, safe_mult) = gdi_safe_kelvin_rgb(kelvin);
             safe_k = planck_k;
-            if planck_k != kelvin {
+            if planck_k != initial_k {
                 let safe_target = multiply_ramp(&base, safe_mult);
                 // SAFETY: Valid DC and `GammaRamp` layout.
                 ok = unsafe {
@@ -354,15 +391,15 @@ pub fn apply_kelvin_to_displays(displays: &[DisplayInfo], kelvin: u32) -> GammaA
                 report.applied_kelvin = report.applied_kelvin.max(safe_k);
             }
             if let Ok(mut exp) = expected_ramps().lock() {
-                exp.insert(d.gdi_device_name.clone(), applied);
+                exp.insert(d.stable_id.clone(), applied);
             }
             if let Ok(mut warned) = gamma_warned().lock() {
-                warned.remove(&d.gdi_device_name);
+                warned.remove(&d.stable_id);
             }
         } else {
             let should_warn = gamma_warned()
                 .lock()
-                .map(|mut w| w.insert(d.gdi_device_name.clone()))
+                .map(|mut w| w.insert(d.stable_id.clone()))
                 .unwrap_or(false);
             if should_warn {
                 log::warn!(
@@ -380,42 +417,42 @@ pub fn apply_kelvin_to_displays(displays: &[DisplayInfo], kelvin: u32) -> GammaA
 
 /// Restores the captured original LUT for a single display (used when a monitor switches SDR -> HDR)
 /// and clears its expected drift-check ramp so LumaSync stops touching it while HDR is active.
-pub fn restore_original_for_display(gdi_device_name: &str) {
+pub fn restore_original_for_display(display: &DisplayInfo) {
     if let Ok(mut exp) = expected_ramps().lock() {
-        exp.remove(gdi_device_name);
+        exp.remove(&display.stable_id);
     }
     let orig = original_ramps()
         .lock()
         .ok()
-        .and_then(|g| g.get(gdi_device_name).cloned());
+        .and_then(|g| g.get(&display.stable_id).map(|e| e.ramp.clone()));
     if let Some(orig) = orig
-        && let Some(dc) = create_display_dc(gdi_device_name)
+        && let Some(dc) = create_display_dc(&display.gdi_device_name)
     {
         // SAFETY: `dc.0` is valid and `orig` matches `SetDeviceGammaRamp` layout.
         unsafe {
             SetDeviceGammaRamp(dc.0, (&orig as *const GammaRamp).cast::<c_void>());
         }
-        log::info!("Restored original LUT for {gdi_device_name} before HDR bypass");
+        log::info!(
+            "Restored original LUT for {} ({}) before HDR bypass",
+            display.friendly_name,
+            display.gdi_device_name
+        );
     }
 }
 
 /// Restores all captured original monitor LUTs. Safe to call from exit, `WM_ENDSESSION`,
 /// and `std::panic::set_hook`.
 pub fn restore_all_original_ramps() {
-    let snapshot: Vec<(String, GammaRamp)> = match original_ramps().lock() {
-        Ok(guard) => guard.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
-        Err(poisoned) => poisoned
-            .into_inner()
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect(),
+    let snapshot: Vec<StoredOriginalRamp> = match original_ramps().lock() {
+        Ok(guard) => guard.values().cloned().collect(),
+        Err(poisoned) => poisoned.into_inner().values().cloned().collect(),
     };
 
-    for (dev_name, orig) in snapshot {
-        if let Some(dc) = create_display_dc(&dev_name) {
-            // SAFETY: `dc.0` is valid and `orig` matches `SetDeviceGammaRamp` layout.
+    for entry in snapshot {
+        if let Some(dc) = create_display_dc(&entry.gdi_device_name) {
+            // SAFETY: `dc.0` is valid and `entry.ramp` matches `SetDeviceGammaRamp` layout.
             unsafe {
-                SetDeviceGammaRamp(dc.0, (&orig as *const GammaRamp).cast::<c_void>());
+                SetDeviceGammaRamp(dc.0, (&entry.ramp as *const GammaRamp).cast::<c_void>());
             }
         }
     }

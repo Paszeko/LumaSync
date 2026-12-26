@@ -10,7 +10,9 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use chrono::{Duration as ChronoDuration, Local, Utc};
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+};
 use windows_sys::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
 };
@@ -33,19 +35,20 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DBT_DEVICEARRIVAL, DBT_DEVICEREMOVECOMPLETE, DBT_DEVTYP_DEVICEINTERFACE,
     DEV_BROADCAST_DEVICEINTERFACE_W, DEV_BROADCAST_HDR, DEVICE_NOTIFY_WINDOW_HANDLE,
-    DefWindowProcW, DestroyWindow, DispatchMessageW, EVENT_SYSTEM_FOREGROUND, GWL_STYLE,
-    GWLP_USERDATA, GetClassNameW, GetForegroundWindow, GetMessageW, GetWindowLongPtrW,
-    GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, HDEVNOTIFY, IsIconic, KillTimer, MSG,
-    PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_POWERSETTINGCHANGE, PostMessageW,
-    PostQuitMessage, RegisterClassExW, RegisterDeviceNotificationW, RegisterWindowMessageW,
-    SetTimer, SetWindowLongPtrW, TranslateMessage, UnregisterDeviceNotification,
-    WINEVENT_OUTOFCONTEXT, WM_APP, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_DEVICECHANGE,
-    WM_DISPLAYCHANGE, WM_ENDSESSION, WM_HOTKEY, WM_LBUTTONUP, WM_POWERBROADCAST,
+    DefWindowProcW, DestroyWindow, DispatchMessageW, EVENT_SYSTEM_FOREGROUND, GA_ROOT, GWL_STYLE,
+    GWLP_USERDATA, GetAncestor, GetClassNameW, GetForegroundWindow, GetMessageW, GetWindowLongPtrW,
+    GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, HDEVNOTIFY, IsIconic, IsWindowVisible,
+    KillTimer, MSG, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_POWERSETTINGCHANGE,
+    PostMessageW, PostQuitMessage, RegisterClassExW, RegisterDeviceNotificationW,
+    RegisterWindowMessageW, SetTimer, SetWindowLongPtrW, TranslateMessage,
+    UnregisterDeviceNotification, WINEVENT_OUTOFCONTEXT, WM_APP, WM_CLOSE, WM_CREATE, WM_DESTROY,
+    WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_ENDSESSION, WM_HOTKEY, WM_LBUTTONUP, WM_POWERBROADCAST,
     WM_QUERYENDSESSION, WM_RBUTTONUP, WM_TIMER, WM_WTSSESSION_CHANGE, WNDCLASSEXW, WS_CAPTION,
-    WS_OVERLAPPED, WS_THICKFRAME, WTS_SESSION_UNLOCK,
+    WS_OVERLAPPED, WS_THICKFRAME, WTS_SESSION_UNLOCK, WindowFromPoint,
 };
 use windows_sys::core::GUID;
 
+use crate::color::GDI_SAFE_MIN_KELVIN;
 use crate::config::{
     Config, RoomLightMode, ThemeMode, default_cache_dir, default_config_path, load_or_create_at,
     parse_hotkey_spec, save_config_at,
@@ -62,7 +65,7 @@ use super::autostart;
 use super::ddc::{CalibrationKind, DdcCommand, DdcWorkerHandle, Win32DdcBackend, WorkerOptions};
 use super::display_topology::{DisplayInfo, enumerate_displays};
 use super::gamma::{
-    GammaApplyReport, RampState, apply_kelvin_to_displays, is_extended_gamma_range_enabled,
+    GammaApplyReport, RampState, apply_per_display_kelvin, is_extended_gamma_range_enabled,
     launch_unlock_gdi_gamma_uac, restore_all_original_ramps, restore_original_for_display,
 };
 use super::theme::{apply_windows_theme, read_current_windows_theme};
@@ -88,6 +91,7 @@ const TIMER_TOPOLOGY_DEBOUNCE_ID: usize = 3;
 const TIMER_GAMMA_RAMP_ID: usize = 4;
 const TIMER_FG_DEBOUNCE_ID: usize = 5;
 const TIMER_GAMMA_VERIFY_ID: usize = 6;
+const TIMER_UNPAUSE_COOLDOWN_ID: usize = 7;
 
 const HOTKEY_ROOM_TOGGLE_ID: i32 = 1;
 
@@ -412,7 +416,7 @@ fn foreground_window_class(fg: HWND) -> String {
     }
 }
 
-fn is_foreground_borderless_fullscreen(fg: HWND) -> bool {
+fn is_window_borderless_fullscreen(fg: HWND) -> bool {
     if fg.is_null() {
         return false;
     }
@@ -532,43 +536,228 @@ pub fn resolve_auto_pause(
     AutoPauseReason::None
 }
 
-fn check_auto_pause(cfg: &Config) -> AutoPauseReason {
-    // SAFETY: Queries current foreground window once.
-    let fg = unsafe { GetForegroundWindow() };
-    let path = foreground_process_path_for(fg);
-    let is_fullscreen = if cfg.pause.pause_on_fullscreen {
-        is_foreground_borderless_fullscreen(fg)
-    } else {
-        false
-    };
-    let quns_state = if is_fullscreen {
-        let mut state: i32 = 0;
-        // SAFETY: `state` is a valid QUERY_USER_NOTIFICATION_STATE out pointer.
-        let hr = unsafe { SHQueryUserNotificationState(&mut state) };
-        (hr >= 0).then_some(state)
-    } else {
-        None
+fn pause_priority(reason: &AutoPauseReason) -> u8 {
+    match reason {
+        AutoPauseReason::ExcludedProcess(_) => 3,
+        AutoPauseReason::GamePath(_)
+        | AutoPauseReason::D3dFullscreen(_)
+        | AutoPauseReason::BorderlessFullscreen(_) => 2,
+        AutoPauseReason::None => 0,
+    }
+}
+
+/// Per-display auto-pause state with a cooldown deadline to absorb rapid focus flapping
+/// (for example between a game launcher and normal desktop windows).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DisplayPauseState {
+    pub active_reason: AutoPauseReason,
+    pub unpause_deadline: Option<Instant>,
+}
+
+impl Default for DisplayPauseState {
+    fn default() -> Self {
+        Self {
+            active_reason: AutoPauseReason::None,
+            unpause_deadline: None,
+        }
+    }
+}
+
+/// Updates a display's pause state with an optional unpause hold duration.
+/// Returns `true` when `state.active_reason` actually changed.
+pub fn update_pause_with_cooldown(
+    state: &mut DisplayPauseState,
+    detected: AutoPauseReason,
+    now: Instant,
+    hold: Duration,
+) -> bool {
+    if detected != AutoPauseReason::None {
+        state.unpause_deadline = None;
+        if state.active_reason != detected {
+            state.active_reason = detected;
+            return true;
+        }
+        return false;
+    }
+
+    if state.active_reason == AutoPauseReason::None {
+        state.unpause_deadline = None;
+        return false;
+    }
+
+    if hold.is_zero() {
+        state.active_reason = AutoPauseReason::None;
+        state.unpause_deadline = None;
+        return true;
+    }
+
+    match state.unpause_deadline {
+        Some(deadline) if now >= deadline => {
+            state.active_reason = AutoPauseReason::None;
+            state.unpause_deadline = None;
+            true
+        }
+        Some(_) => false,
+        None => {
+            state.unpause_deadline = Some(now + hold);
+            false
+        }
+    }
+}
+
+/// Resolves auto-pause for an unfocused monitor probed via `WindowFromPoint`:
+/// preserves color-critical excluded apps and fullscreen windows/games while ignoring
+/// small idle launcher windows sitting in the background on a secondary display.
+pub fn resolve_unfocused_monitor_pause(
+    path: Option<&str>,
+    is_borderless_fullscreen: bool,
+    quns_state: Option<i32>,
+    cfg: &Config,
+) -> AutoPauseReason {
+    let reason = resolve_auto_pause(path, is_borderless_fullscreen, quns_state, cfg);
+    match reason {
+        AutoPauseReason::ExcludedProcess(_)
+        | AutoPauseReason::D3dFullscreen(_)
+        | AutoPauseReason::BorderlessFullscreen(_) => reason,
+        AutoPauseReason::GamePath(_) if is_borderless_fullscreen => reason,
+        AutoPauseReason::GamePath(_) | AutoPauseReason::None => AutoPauseReason::None,
+    }
+}
+
+fn query_quns_state() -> Option<i32> {
+    let mut state: i32 = 0;
+    // SAFETY: `state` is a valid QUERY_USER_NOTIFICATION_STATE out pointer.
+    let hr = unsafe { SHQueryUserNotificationState(&mut state) };
+    (hr >= 0).then_some(state)
+}
+
+fn detect_display_raw_pauses(
+    displays: &[DisplayInfo],
+    cfg: &Config,
+) -> HashMap<String, AutoPauseReason> {
+    let mut out: HashMap<String, AutoPauseReason> = displays
+        .iter()
+        .map(|d| (d.stable_id.clone(), AutoPauseReason::None))
+        .collect();
+
+    if !cfg.pause.pause_on_fullscreen
+        && !cfg.pause.pause_on_game_paths
+        && cfg.pause.excluded_processes.is_empty()
+    {
+        return out;
+    }
+
+    let mut quns_cache: Option<Option<i32>> = None;
+    let mut get_quns = || -> Option<i32> {
+        if let Some(cached) = quns_cache {
+            cached
+        } else {
+            let val = query_quns_state();
+            quns_cache = Some(val);
+            val
+        }
     };
 
-    resolve_auto_pause(path.as_deref(), is_fullscreen, quns_state, cfg)
+    // SAFETY: Queries current foreground window once.
+    let fg = unsafe { GetForegroundWindow() };
+    let mut fg_hmon_raw: isize = 0;
+    if !fg.is_null() {
+        // SAFETY: `fg` is non-null.
+        fg_hmon_raw = unsafe { MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST) } as isize;
+        let path = foreground_process_path_for(fg);
+        let is_fullscreen = if cfg.pause.pause_on_fullscreen {
+            is_window_borderless_fullscreen(fg)
+        } else {
+            false
+        };
+        let quns_state = if is_fullscreen { get_quns() } else { None };
+        let fg_reason = resolve_auto_pause(path.as_deref(), is_fullscreen, quns_state, cfg);
+
+        if !cfg.pause.per_monitor {
+            for val in out.values_mut() {
+                *val = fg_reason.clone();
+            }
+            return out;
+        }
+
+        if let Some(d) = displays.iter().find(|d| d.hmonitor_raw == fg_hmon_raw) {
+            out.insert(d.stable_id.clone(), fg_reason);
+        }
+    }
+
+    if !cfg.pause.per_monitor {
+        return out;
+    }
+
+    for d in displays {
+        if d.hmonitor_raw == fg_hmon_raw {
+            continue;
+        }
+        let (left, top, right, bottom) = d.monitor_rect;
+        if right <= left || bottom <= top {
+            continue;
+        }
+        let cx = left + (right - left) / 2;
+        let cy = top + (bottom - top) / 2;
+        // SAFETY: Pure read-only hit test at the monitor's center point.
+        let hit = unsafe { WindowFromPoint(POINT { x: cx, y: cy }) };
+        if hit.is_null() {
+            continue;
+        }
+        // SAFETY: `hit` is non-null.
+        let root = unsafe { GetAncestor(hit, GA_ROOT) };
+        if root.is_null() {
+            continue;
+        }
+        // SAFETY: Read-only visibility and minimized checks on valid root HWND.
+        if unsafe { IsWindowVisible(root) } == 0 || unsafe { IsIconic(root) } != 0 {
+            continue;
+        }
+        let class_name = foreground_window_class(root);
+        if is_shell_window_class(&class_name) {
+            continue;
+        }
+        // SAFETY: Confirm the root window actually belongs to this display.
+        if (unsafe { MonitorFromWindow(root, MONITOR_DEFAULTTONEAREST) } as isize) != d.hmonitor_raw
+        {
+            continue;
+        }
+        let path = foreground_process_path_for(root);
+        let is_fs = (cfg.pause.pause_on_fullscreen || cfg.pause.pause_on_game_paths)
+            && is_window_borderless_fullscreen(root);
+        let quns_state = if is_fs && cfg.pause.pause_on_fullscreen {
+            get_quns()
+        } else {
+            None
+        };
+        let reason = resolve_unfocused_monitor_pause(path.as_deref(), is_fs, quns_state, cfg);
+        out.insert(d.stable_id.clone(), reason);
+    }
+
+    out
 }
 
 struct AppController {
     hwnd: HWND,
     cfg: Config,
     engine: DecisionEngine,
-    ramp: RampState,
+    ramps: HashMap<String, RampState>,
     displays: Vec<DisplayInfo>,
     known_display_ids: HashSet<String>,
-    prev_hdr_devices: HashSet<String>,
+    prev_hdr_ids: HashSet<String>,
     tray: TrayHandle,
     ddc_worker: DdcWorkerHandle,
     weather_worker: WeatherWorkerHandle,
     last_eval_wall: Instant,
     last_weather_wall: Instant,
-    last_pause_reason: AutoPauseReason,
+    display_pauses: HashMap<String, DisplayPauseState>,
+    last_combined_pause: AutoPauseReason,
     last_theme: Option<crate::engine::Theme>,
     last_gamma_report: GammaApplyReport,
+    last_target_kelvin: u32,
+    last_raw_targets: HashMap<String, u32>,
+    gdi_extended_range: bool,
+    force_gamma_apply: bool,
     last_tooltip: String,
     last_tray_room_mode: RoomLightMode,
     verify_rounds_left: u8,
@@ -585,10 +774,10 @@ impl AppController {
         let displays = enumerate_displays();
         let known_display_ids: HashSet<String> =
             displays.iter().map(|d| d.stable_id.clone()).collect();
-        let prev_hdr_devices: HashSet<String> = displays
+        let prev_hdr_ids: HashSet<String> = displays
             .iter()
             .filter(|d| d.is_hdr)
-            .map(|d| d.gdi_device_name.clone())
+            .map(|d| d.stable_id.clone())
             .collect();
 
         let hwnd_raw_status = hwnd as isize;
@@ -646,18 +835,23 @@ impl AppController {
             hwnd,
             cfg,
             engine,
-            ramp: RampState::default(),
+            ramps: HashMap::new(),
             displays,
             known_display_ids,
-            prev_hdr_devices,
+            prev_hdr_ids,
             tray,
             ddc_worker,
             weather_worker,
             last_eval_wall: Instant::now(),
             last_weather_wall: Instant::now(),
-            last_pause_reason: AutoPauseReason::None,
+            display_pauses: HashMap::new(),
+            last_combined_pause: AutoPauseReason::None,
             last_theme: initial_os_theme,
             last_gamma_report: GammaApplyReport::default(),
+            last_target_kelvin: 6500,
+            last_raw_targets: HashMap::new(),
+            gdi_extended_range: is_extended_gamma_range_enabled(),
+            force_gamma_apply: true,
             last_tooltip: String::new(),
             last_tray_room_mode: RoomLightMode::Off,
             verify_rounds_left: 0,
@@ -780,12 +974,7 @@ impl AppController {
 
     fn initial_sync(&mut self) {
         let decision = self.evaluate_now(true);
-        let targets = self.collect_ddc_targets(
-            decision.global_brightness_pct,
-            decision.brightness_factor,
-            decision.ddc_active,
-            true,
-        );
+        let targets = self.collect_ddc_targets(&decision, true);
         self.ddc_worker.send(DdcCommand::Reconfigure {
             displays: self.displays.clone(),
             targets_pct: targets,
@@ -797,6 +986,108 @@ impl AppController {
                 false,
             );
         }
+    }
+
+    fn any_ramp_active(&self) -> bool {
+        self.ramps.values().any(|r| r.active)
+    }
+
+    fn active_pause_kind_for(&self, stable_id: &str) -> AutoPauseKind {
+        self.display_pauses
+            .get(stable_id)
+            .map(|s| s.active_reason.kind())
+            .unwrap_or(AutoPauseKind::None)
+    }
+
+    fn effective_kelvin(&self, raw_kelvin: u32) -> u32 {
+        if !self.gdi_extended_range && raw_kelvin < GDI_SAFE_MIN_KELVIN {
+            GDI_SAFE_MIN_KELVIN
+        } else {
+            raw_kelvin
+        }
+    }
+
+    fn update_unpause_cooldown_timer(&self, now: Instant) {
+        let earliest = self
+            .display_pauses
+            .values()
+            .filter_map(|s| s.unpause_deadline)
+            .min();
+        if let Some(deadline) = earliest {
+            let remaining_ms = deadline
+                .saturating_duration_since(now)
+                .as_millis()
+                .min(u32::MAX as u128) as u32;
+            let wait_ms = remaining_ms.saturating_add(20).max(50);
+            // SAFETY: Arms one-shot cooldown timer on valid HWND to exit pause on time.
+            unsafe {
+                SetTimer(self.hwnd, TIMER_UNPAUSE_COOLDOWN_ID, wait_ms, None);
+            }
+        } else {
+            // SAFETY: Stops cooldown timer when no display is waiting to unpause.
+            unsafe {
+                KillTimer(self.hwnd, TIMER_UNPAUSE_COOLDOWN_ID);
+            }
+        }
+    }
+
+    fn update_pauses(&mut self) -> (AutoPauseReason, HashMap<String, AutoPauseKind>) {
+        let now = Instant::now();
+        let hold = Duration::from_secs(u64::from(self.cfg.pause.unpause_delay_secs));
+        let mut raw_pauses = detect_display_raw_pauses(&self.displays, &self.cfg);
+
+        if !self.cfg.pause.per_monitor {
+            let global_raw = raw_pauses
+                .values()
+                .max_by_key(|r| pause_priority(r))
+                .cloned()
+                .unwrap_or(AutoPauseReason::None);
+            for val in raw_pauses.values_mut() {
+                *val = global_raw.clone();
+            }
+        }
+
+        let mut prev_kinds = HashMap::with_capacity(self.displays.len());
+        let mut combined = AutoPauseReason::None;
+
+        for d in &self.displays {
+            let detected = raw_pauses
+                .remove(&d.stable_id)
+                .unwrap_or(AutoPauseReason::None);
+            let state = self.display_pauses.entry(d.stable_id.clone()).or_default();
+            prev_kinds.insert(d.stable_id.clone(), state.active_reason.kind());
+
+            let changed = update_pause_with_cooldown(state, detected, now, hold);
+            if changed && self.cfg.pause.per_monitor {
+                match state.active_reason.label() {
+                    Some(ref label) => {
+                        log::info!("Auto-pause engaged on {}: {label}", d.friendly_name);
+                    }
+                    None => {
+                        log::info!(
+                            "Auto-pause disengaged on {}; resuming schedule",
+                            d.friendly_name
+                        );
+                    }
+                }
+            }
+            if pause_priority(&state.active_reason) > pause_priority(&combined) {
+                combined = state.active_reason.clone();
+            }
+        }
+
+        if combined != self.last_combined_pause {
+            if !self.cfg.pause.per_monitor {
+                match combined.label() {
+                    Some(ref label) => log::info!("Auto-pause engaged: {label}"),
+                    None => log::info!("Auto-pause disengaged; resuming schedule"),
+                }
+            }
+            self.last_combined_pause = combined.clone();
+        }
+
+        self.update_unpause_cooldown_timer(now);
+        (combined, prev_kinds)
     }
 
     fn evaluate_now(&mut self, start_smooth_ramp: bool) -> crate::engine::EngineDecision {
@@ -816,15 +1107,8 @@ impl AppController {
             self.cfg.weather.enabled,
         );
         let lux_est = estimate_lux(weather_sample.as_ref(), solar.elevation_deg);
-        let pause_reason = check_auto_pause(&self.cfg);
-        if pause_reason != self.last_pause_reason {
-            match pause_reason.label() {
-                Some(ref label) => log::info!("Auto-pause engaged: {label}"),
-                None => log::info!("Auto-pause disengaged; resuming schedule"),
-            }
-            self.last_pause_reason = pause_reason.clone();
-        }
-        let auto_pause = pause_reason.kind();
+        let (combined_pause, prev_kinds) = self.update_pauses();
+        let auto_pause = combined_pause.kind();
 
         let decision = self.engine.evaluate(
             &EvalInput {
@@ -847,32 +1131,96 @@ impl AppController {
 
         if decision.should_apply_kelvin {
             self.engine.mark_kelvin_applied(decision.target_kelvin);
-            if start_smooth_ramp {
-                self.ramp
-                    .start(decision.target_kelvin, self.cfg.circadian.ramp_duration_ms);
-                if self.ramp.active {
-                    // SAFETY: Starts smooth ramp timer only while actively transitioning.
-                    unsafe {
-                        SetTimer(self.hwnd, TIMER_GAMMA_RAMP_ID, GAMMA_RAMP_STEP_MS, None);
+        }
+
+        let mut raw_targets = HashMap::with_capacity(self.displays.len());
+        let mut any_needs_apply = self.force_gamma_apply;
+        let mut any_snapped = self.force_gamma_apply;
+
+        for d in &self.displays {
+            if d.is_hdr {
+                continue;
+            }
+            let disp_pause_kind = self.active_pause_kind_for(&d.stable_id);
+            let (target_k, _, _) = decision.profile_for_pause(disp_pause_kind, &self.cfg);
+            raw_targets.insert(d.stable_id.clone(), target_k);
+            let eff_k = self.effective_kelvin(target_k);
+            let was_paused = prev_kinds.get(&d.stable_id).is_some_and(|k| k.is_paused());
+
+            let ramp = self.ramps.entry(d.stable_id.clone()).or_default();
+            let pause_kind_changed = prev_kinds.get(&d.stable_id).copied() != Some(disp_pause_kind);
+            let disp_needs_update = self.force_gamma_apply
+                || start_smooth_ramp
+                || pause_kind_changed
+                || (decision.blue_light_paused && ramp.target_kelvin != eff_k)
+                || ramp.target_kelvin.abs_diff(eff_k) >= self.cfg.circadian.min_kelvin_delta
+                || (!ramp.active && ramp.current_kelvin != ramp.target_kelvin);
+
+            if disp_needs_update {
+                any_needs_apply = true;
+                let should_ramp = disp_pause_kind == AutoPauseKind::None
+                    && (start_smooth_ramp
+                        || (!self.force_gamma_apply
+                            && (was_paused || ramp.current_kelvin.abs_diff(eff_k) >= 150)));
+                if should_ramp {
+                    ramp.start(eff_k, self.cfg.circadian.ramp_duration_ms);
+                    if !ramp.active {
+                        any_snapped = true;
                     }
                 } else {
-                    self.last_gamma_report =
-                        apply_kelvin_to_displays(&self.displays, decision.target_kelvin);
+                    ramp.current_kelvin = eff_k;
+                    ramp.target_kelvin = eff_k;
+                    ramp.active = false;
+                    any_snapped = true;
                 }
-            } else {
-                if self.ramp.active {
-                    // SAFETY: Stop any active ramp timer when jumping directly to target Kelvin.
-                    unsafe {
-                        KillTimer(self.hwnd, TIMER_GAMMA_RAMP_ID);
-                    }
-                }
-                self.ramp.current_kelvin = decision.target_kelvin;
-                self.ramp.target_kelvin = decision.target_kelvin;
-                self.ramp.active = false;
-                self.last_gamma_report =
-                    apply_kelvin_to_displays(&self.displays, decision.target_kelvin);
             }
         }
+
+        self.last_target_kelvin = raw_targets
+            .values()
+            .copied()
+            .min()
+            .unwrap_or(decision.target_kelvin);
+        self.last_raw_targets = raw_targets.clone();
+
+        if self.any_ramp_active() {
+            // SAFETY: Starts smooth ramp timer only while at least one display is transitioning.
+            unsafe {
+                SetTimer(self.hwnd, TIMER_GAMMA_RAMP_ID, GAMMA_RAMP_STEP_MS, None);
+            }
+            if any_snapped {
+                let mut immediate = HashMap::with_capacity(raw_targets.len());
+                for (id, &raw_k) in &raw_targets {
+                    if let Some(ramp) = self.ramps.get(id)
+                        && ramp.active
+                    {
+                        immediate.insert(id.clone(), ramp.current_kelvin);
+                    } else {
+                        immediate.insert(id.clone(), raw_k);
+                    }
+                }
+                self.last_gamma_report = apply_per_display_kelvin(
+                    &self.displays,
+                    &immediate,
+                    self.last_target_kelvin,
+                    self.gdi_extended_range,
+                );
+            }
+        } else {
+            // SAFETY: Stop any active ramp timer when all displays are at target.
+            unsafe {
+                KillTimer(self.hwnd, TIMER_GAMMA_RAMP_ID);
+            }
+            if any_needs_apply {
+                self.last_gamma_report = apply_per_display_kelvin(
+                    &self.displays,
+                    &raw_targets,
+                    self.last_target_kelvin,
+                    self.gdi_extended_range,
+                );
+            }
+        }
+        self.force_gamma_apply = false;
 
         let statuses = self.ddc_worker.snapshot_statuses();
         let tooltip = format_tray_tooltip(&decision, &statuses, self.gdi_clamped_kelvin());
@@ -888,7 +1236,7 @@ impl AppController {
 
     fn gdi_clamped_kelvin(&self) -> Option<u32> {
         (self.last_gamma_report.gdi_clamped
-            && self.last_gamma_report.applied_kelvin > self.ramp.target_kelvin)
+            && self.last_gamma_report.applied_kelvin > self.last_target_kelvin)
             .then_some(self.last_gamma_report.applied_kelvin)
     }
 
@@ -901,12 +1249,7 @@ impl AppController {
             }
         }
         let decision = self.evaluate_now(true);
-        let targets = self.collect_ddc_targets(
-            decision.global_brightness_pct,
-            decision.brightness_factor,
-            decision.ddc_active,
-            true,
-        );
+        let targets = self.collect_ddc_targets(&decision, true);
         if !targets.is_empty() {
             self.ddc_worker.send(DdcCommand::SetTargets(targets));
         }
@@ -918,39 +1261,58 @@ impl AppController {
         );
     }
 
-    fn dispatch_ddc_updates(&mut self, force_sync: bool) {
+    fn dispatch_ddc_updates(&mut self, force_sync: bool) -> bool {
         let decision = self.evaluate_now(false);
-        let targets = self.collect_ddc_targets(
-            decision.global_brightness_pct,
-            decision.brightness_factor,
-            decision.ddc_active,
-            force_sync,
-        );
-        if !targets.is_empty() {
+        let targets = self.collect_ddc_targets(&decision, force_sync);
+        if targets.is_empty() {
+            false
+        } else {
             self.ddc_worker.send(DdcCommand::SetTargets(targets));
+            true
         }
     }
 
     fn collect_ddc_targets(
         &mut self,
-        global_pct: u8,
-        brightness_factor: f64,
-        ddc_active: bool,
+        decision: &crate::engine::EngineDecision,
         force_sync: bool,
     ) -> HashMap<String, u8> {
+        self.collect_ddc_targets_matching(decision, force_sync, |_| true)
+    }
+
+    fn collect_ddc_targets_matching<F>(
+        &mut self,
+        decision: &crate::engine::EngineDecision,
+        force_sync: bool,
+        mut include: F,
+    ) -> HashMap<String, u8>
+    where
+        F: FnMut(&str) -> bool,
+    {
         let mut map = HashMap::new();
-        if !ddc_active {
-            return map;
-        }
+        let span = f64::from(
+            self.cfg
+                .ddc
+                .sunny_brightness
+                .saturating_sub(self.cfg.ddc.night_brightness),
+        );
         for d in &self.displays {
-            if d.is_hdr {
+            if d.is_hdr || !include(&d.stable_id) {
                 continue;
             }
+            let pause_kind = self.active_pause_kind_for(&d.stable_id);
+            let (_, ddc_active, factor) = decision.profile_for_pause(pause_kind, &self.cfg);
+            if !ddc_active {
+                continue;
+            }
+            let global_pct = (f64::from(self.cfg.ddc.night_brightness) + factor * span)
+                .round()
+                .clamp(0.0, 100.0) as u8;
             if let Some(target) = self.engine.target_for_monitor(
                 &d.stable_id,
                 &d.friendly_name,
                 global_pct,
-                brightness_factor,
+                factor,
                 &self.cfg,
                 force_sync,
             ) {
@@ -1008,16 +1370,16 @@ impl AppController {
             .collect();
 
         // Restore original LUTs for any monitor transitioning from SDR -> HDR so warm LUT never sticks.
-        let mut new_hdr_devices = HashSet::new();
+        let mut new_hdr_ids = HashSet::new();
         for d in &new_displays {
             if d.is_hdr {
-                if !self.prev_hdr_devices.contains(&d.gdi_device_name) {
-                    restore_original_for_display(&d.gdi_device_name);
+                if !self.prev_hdr_ids.contains(&d.stable_id) {
+                    restore_original_for_display(d);
                 }
-                new_hdr_devices.insert(d.gdi_device_name.clone());
+                new_hdr_ids.insert(d.stable_id.clone());
             }
         }
-        self.prev_hdr_devices = new_hdr_devices;
+        self.prev_hdr_ids = new_hdr_ids;
 
         log::info!(
             "Display topology reconfigured: {} active displays ({} new)",
@@ -1025,22 +1387,21 @@ impl AppController {
             added.len()
         );
 
+        self.display_pauses.retain(|id, _| new_ids.contains(id));
+        self.ramps.retain(|id, _| new_ids.contains(id));
+        self.last_raw_targets.retain(|id, _| new_ids.contains(id));
         self.displays = new_displays;
         self.known_display_ids = new_ids;
 
         // Force a single clean gamma LUT sync across all active non-HDR displays and keep
         // `last_gamma_report` + tooltip consistent.
+        self.force_gamma_apply = true;
         self.engine.invalidate_applied_kelvin();
         let decision = self.evaluate_now(false);
 
         // Immediately sync all monitors (including newly connected/woken ones) on DdcWorker.
         self.engine.clear_ddc_deadband_cache();
-        let targets = self.collect_ddc_targets(
-            decision.global_brightness_pct,
-            decision.brightness_factor,
-            decision.ddc_active,
-            true,
-        );
+        let targets = self.collect_ddc_targets(&decision, true);
         self.ddc_worker.send(DdcCommand::Reconfigure {
             displays: self.displays.clone(),
             targets_pct: targets,
@@ -1059,35 +1420,71 @@ impl AppController {
         }
     }
 
-    /// Runs once the foreground has been stable for `FG_DEBOUNCE_MS`: cheap no-op unless the
-    /// auto-pause state really changed, in which case Kelvin/DDC are switched instantly (no ramp,
-    /// no 30 fps gamma writes that would stutter a fullscreen game while alt-tabbing).
+    /// Runs once the foreground has been stable for `FG_DEBOUNCE_MS`: evaluates per-monitor pause
+    /// state and unpause cooldown timers, switching changed displays immediately without a ramp
+    /// when entering pause (or smoothly when exiting after cooldown).
     fn handle_foreground_settled(&mut self) {
         // SAFETY: one-shot debounce timer cleanup.
         unsafe {
             KillTimer(self.hwnd, TIMER_FG_DEBOUNCE_ID);
         }
-        let was_kind = self.last_pause_reason.kind();
-        let new_reason = check_auto_pause(&self.cfg);
-        let new_kind = new_reason.kind();
-        let changed = new_reason != self.last_pause_reason;
-        if changed {
-            let decision = self.evaluate_now(false);
-            if was_kind != new_kind && decision.ddc_active {
-                let targets = self.collect_ddc_targets(
-                    decision.global_brightness_pct,
-                    decision.brightness_factor,
-                    true,
-                    true,
-                );
-                if !targets.is_empty() {
-                    self.ddc_worker.send(DdcCommand::SetTargets(targets));
-                }
+        let prev_reasons: HashMap<String, AutoPauseReason> = self
+            .displays
+            .iter()
+            .map(|d| {
+                let reason = self
+                    .display_pauses
+                    .get(&d.stable_id)
+                    .map(|s| s.active_reason.clone())
+                    .unwrap_or(AutoPauseReason::None);
+                (d.stable_id.clone(), reason)
+            })
+            .collect();
+        let prev_kinds: HashMap<String, AutoPauseKind> = self
+            .displays
+            .iter()
+            .map(|d| {
+                (
+                    d.stable_id.clone(),
+                    self.active_pause_kind_for(&d.stable_id),
+                )
+            })
+            .collect();
+
+        let decision = self.evaluate_now(false);
+
+        let mut any_reason_changed = false;
+        let mut changed_kind_ids = HashSet::new();
+        let mut any_game_active = false;
+        for d in &self.displays {
+            let new_reason = self
+                .display_pauses
+                .get(&d.stable_id)
+                .map(|s| &s.active_reason)
+                .unwrap_or(&AutoPauseReason::None);
+            if prev_reasons.get(&d.stable_id) != Some(new_reason) {
+                any_reason_changed = true;
+            }
+            let new_kind = new_reason.kind();
+            if prev_kinds.get(&d.stable_id).copied() != Some(new_kind) {
+                changed_kind_ids.insert(d.stable_id.clone());
+            }
+            if new_kind == AutoPauseKind::GameOrFullscreen {
+                any_game_active = true;
             }
         }
+
+        if !changed_kind_ids.is_empty() {
+            let targets = self
+                .collect_ddc_targets_matching(&decision, true, |id| changed_kind_ids.contains(id));
+            if !targets.is_empty() {
+                self.ddc_worker.send(DdcCommand::SetTargets(targets));
+            }
+        }
+
         // Only run the short gamma drift check on pause transitions or while a game/fullscreen
         // window is active (avoids polling GetDeviceGammaRamp on ordinary desktop alt-tabs).
-        if changed || new_kind == AutoPauseKind::GameOrFullscreen {
+        if any_reason_changed || any_game_active {
             self.verify_rounds_left = GAMMA_VERIFY_ROUNDS;
             // SAFETY: valid HWND and positive interval.
             unsafe {
@@ -1102,7 +1499,9 @@ impl AppController {
     }
 
     fn handle_gamma_verify_tick(&mut self) {
-        super::gamma::reapply_if_drifted(&self.displays);
+        if !self.any_ramp_active() {
+            super::gamma::reapply_if_drifted(&self.displays);
+        }
         self.verify_rounds_left = self.verify_rounds_left.saturating_sub(1);
         if self.verify_rounds_left == 0 {
             // SAFETY: stop the short-lived verify timer; idle CPU stays at zero.
@@ -1113,10 +1512,36 @@ impl AppController {
     }
 
     fn handle_gamma_ramp_tick(&mut self) {
-        let (kelvin, done) = self.ramp.step(GAMMA_RAMP_STEP_MS);
-        self.last_gamma_report = apply_kelvin_to_displays(&self.displays, kelvin);
-        if done {
-            // SAFETY: Kill high-frequency timer immediately once smooth ramp finishes.
+        let mut targets = HashMap::with_capacity(self.displays.len());
+        for d in &self.displays {
+            if d.is_hdr {
+                continue;
+            }
+            let raw_k = self
+                .last_raw_targets
+                .get(&d.stable_id)
+                .copied()
+                .unwrap_or(self.last_target_kelvin);
+            if let Some(ramp) = self.ramps.get_mut(&d.stable_id) {
+                if ramp.active {
+                    let (step_k, done) = ramp.step(GAMMA_RAMP_STEP_MS);
+                    // Pass raw target Kelvin on the final tick so `gdi_clamped` stays exact.
+                    targets.insert(d.stable_id.clone(), if done { raw_k } else { step_k });
+                } else {
+                    targets.insert(d.stable_id.clone(), raw_k);
+                }
+            } else {
+                targets.insert(d.stable_id.clone(), raw_k);
+            }
+        }
+        self.last_gamma_report = apply_per_display_kelvin(
+            &self.displays,
+            &targets,
+            self.last_target_kelvin,
+            self.gdi_extended_range,
+        );
+        if !self.any_ramp_active() {
+            // SAFETY: Kill high-frequency timer immediately once all smooth ramps finish.
             unsafe {
                 KillTimer(self.hwnd, TIMER_GAMMA_RAMP_ID);
             }
@@ -1153,12 +1578,7 @@ impl AppController {
                 self.engine
                     .set_room_light_mode_from_config(self.engine.room_light_mode);
                 let decision = self.evaluate_now(true);
-                let targets = self.collect_ddc_targets(
-                    decision.global_brightness_pct,
-                    decision.brightness_factor,
-                    decision.ddc_active,
-                    true,
-                );
+                let targets = self.collect_ddc_targets(&decision, true);
                 if !targets.is_empty() {
                     self.ddc_worker.send(DdcCommand::SetTargets(targets));
                 }
@@ -1263,18 +1683,15 @@ impl AppController {
                     self.engine
                         .set_room_light_mode_from_config(new_cfg.room_light.mode);
                     self.cfg = new_cfg;
+                    self.gdi_extended_range = is_extended_gamma_range_enabled();
+                    self.force_gamma_apply = true;
                     self.last_theme = None;
                     self.weather_worker.update_config(&self.cfg);
                     self.register_room_hotkey();
                     self.start_timers();
                     self.engine.clear_ddc_deadband_cache();
                     let decision = self.evaluate_now(true);
-                    let targets = self.collect_ddc_targets(
-                        decision.global_brightness_pct,
-                        decision.brightness_factor,
-                        decision.ddc_active,
-                        true,
-                    );
+                    let targets = self.collect_ddc_targets(&decision, true);
                     if !targets.is_empty() {
                         self.ddc_worker.send(DdcCommand::SetTargets(targets));
                     }
@@ -1314,6 +1731,7 @@ impl AppController {
             KillTimer(self.hwnd, TIMER_GAMMA_RAMP_ID);
             KillTimer(self.hwnd, TIMER_FG_DEBOUNCE_ID);
             KillTimer(self.hwnd, TIMER_GAMMA_VERIFY_ID);
+            KillTimer(self.hwnd, TIMER_UNPAUSE_COOLDOWN_ID);
         }
 
         // Restore original gamma LUTs IMMEDIATELY (< 2 ms) before waiting on background threads
@@ -1388,10 +1806,22 @@ unsafe extern "system" fn wnd_proc(
         WM_TIMER => {
             match wparam {
                 TIMER_EVAL_ID => {
-                    app.dispatch_ddc_updates(false);
-                    super::gamma::reapply_if_drifted(&app.displays);
+                    let sent = app.dispatch_ddc_updates(false);
+                    if !sent && app.ddc_worker.has_pending_retries() {
+                        app.ddc_worker.send(DdcCommand::RetryPending);
+                    }
+                    if !app.any_ramp_active() {
+                        super::gamma::reapply_if_drifted(&app.displays);
+                    }
                 }
                 TIMER_FG_DEBOUNCE_ID => app.handle_foreground_settled(),
+                TIMER_UNPAUSE_COOLDOWN_ID => {
+                    // SAFETY: one-shot cooldown timer cleanup.
+                    unsafe {
+                        KillTimer(hwnd, TIMER_UNPAUSE_COOLDOWN_ID);
+                    }
+                    app.handle_foreground_settled();
+                }
                 TIMER_GAMMA_VERIFY_ID => app.handle_gamma_verify_tick(),
                 TIMER_WEATHER_ID => {
                     if app.cfg.weather.enabled {
@@ -1548,7 +1978,7 @@ unsafe extern "system" fn wnd_proc(
                 let statuses = app.ddc_worker.snapshot_statuses();
                 let theme_mode = app.engine.theme_override.unwrap_or(app.cfg.theme.mode);
                 let loc_label = app.location_label();
-                let pause_label = app.last_pause_reason.label();
+                let pause_label = app.last_combined_pause.label();
                 let toggle_preset = if app.engine.last_active_room_preset.is_lit() {
                     app.engine.last_active_room_preset
                 } else {
@@ -1870,6 +2300,135 @@ mod tests {
         assert_eq!(
             resolve_auto_pause(Some(r"C:\Apps\Cinema.exe"), true, None, &cfg),
             AutoPauseReason::BorderlessFullscreen("Cinema.exe".to_string())
+        );
+    }
+
+    #[test]
+    fn unpause_cooldown_prevents_flapping_and_expires_cleanly() {
+        let mut state = DisplayPauseState::default();
+        let t0 = Instant::now();
+        let hold = Duration::from_secs(8);
+        let launcher = AutoPauseReason::GamePath("vodka-launcher.exe".to_string());
+
+        // Entering pause takes effect immediately with no deadline.
+        assert!(update_pause_with_cooldown(
+            &mut state,
+            launcher.clone(),
+            t0,
+            hold
+        ));
+        assert_eq!(state.active_reason, launcher);
+        assert_eq!(state.unpause_deadline, None);
+
+        // Losing focus starts the 8s cooldown without flapping active_reason.
+        assert!(!update_pause_with_cooldown(
+            &mut state,
+            AutoPauseReason::None,
+            t0 + Duration::from_secs(2),
+            hold
+        ));
+        assert_eq!(state.active_reason, launcher);
+        assert_eq!(state.unpause_deadline, Some(t0 + Duration::from_secs(10)));
+
+        // Still held at t+5s.
+        assert!(!update_pause_with_cooldown(
+            &mut state,
+            AutoPauseReason::None,
+            t0 + Duration::from_secs(5),
+            hold
+        ));
+        assert_eq!(state.active_reason, launcher);
+
+        // Re-focusing cancels the pending cooldown deadline.
+        assert!(!update_pause_with_cooldown(
+            &mut state,
+            launcher.clone(),
+            t0 + Duration::from_secs(6),
+            hold
+        ));
+        assert_eq!(state.unpause_deadline, None);
+
+        // Losing focus again sets a fresh deadline from t+6s -> t+14s.
+        assert!(!update_pause_with_cooldown(
+            &mut state,
+            AutoPauseReason::None,
+            t0 + Duration::from_secs(6),
+            hold
+        ));
+        assert_eq!(state.unpause_deadline, Some(t0 + Duration::from_secs(14)));
+
+        // Expiring once now >= deadline disengages cleanly.
+        assert!(update_pause_with_cooldown(
+            &mut state,
+            AutoPauseReason::None,
+            t0 + Duration::from_secs(14),
+            hold
+        ));
+        assert_eq!(state.active_reason, AutoPauseReason::None);
+        assert_eq!(state.unpause_deadline, None);
+
+        // Zero hold disengages immediately.
+        assert!(update_pause_with_cooldown(
+            &mut state,
+            launcher,
+            t0 + Duration::from_secs(20),
+            Duration::ZERO
+        ));
+        assert!(update_pause_with_cooldown(
+            &mut state,
+            AutoPauseReason::None,
+            t0 + Duration::from_secs(21),
+            Duration::ZERO
+        ));
+        assert_eq!(state.active_reason, AutoPauseReason::None);
+    }
+
+    #[test]
+    fn unfocused_monitor_pause_keeps_fullscreen_and_excluded_only() {
+        let cfg = Config::default();
+
+        // Color-critical excluded app stays paused even when windowed on an unfocused monitor.
+        assert_eq!(
+            resolve_unfocused_monitor_pause(
+                Some(r"C:\Program Files\Adobe\Photoshop.exe"),
+                false,
+                None,
+                &cfg,
+            ),
+            AutoPauseReason::ExcludedProcess("Photoshop.exe".to_string())
+        );
+
+        // Fullscreen game stays paused on an unfocused monitor.
+        assert_eq!(
+            resolve_unfocused_monitor_pause(
+                Some(r"D:\Games\Vodka\vodka.exe"),
+                true,
+                Some(QUNS_RUNNING_D3D_FULL_SCREEN),
+                &cfg,
+            ),
+            AutoPauseReason::GamePath("vodka.exe".to_string())
+        );
+
+        // Fullscreen non-game app stays paused on an unfocused monitor.
+        assert_eq!(
+            resolve_unfocused_monitor_pause(
+                Some(r"C:\Apps\Cinema.exe"),
+                true,
+                Some(QUNS_RUNNING_D3D_FULL_SCREEN),
+                &cfg,
+            ),
+            AutoPauseReason::D3dFullscreen(Some("Cinema.exe".to_string()))
+        );
+
+        // Small non-fullscreen game launcher sitting on a secondary monitor must NOT hold pause.
+        assert_eq!(
+            resolve_unfocused_monitor_pause(
+                Some(r"D:\Games\Vodka\vodka-launcher.exe"),
+                false,
+                Some(QUNS_BUSY),
+                &cfg,
+            ),
+            AutoPauseReason::None
         );
     }
 }

@@ -28,6 +28,10 @@ pub struct DisplayInfo {
     pub gdi_device_name: String,
     /// Transient `HMONITOR` handle stored as `isize` for thread-safe passing to `DdcWorker`.
     pub hmonitor_raw: isize,
+    /// Virtual desktop monitor rectangle `(left, top, right, bottom)`.
+    pub monitor_rect: (i32, i32, i32, i32),
+    /// Virtual desktop work-area rectangle `(left, top, right, bottom)`.
+    pub work_rect: (i32, i32, i32, i32),
     /// True if Windows HDR (Advanced Color) is currently active on this display.
     pub is_hdr: bool,
 }
@@ -39,12 +43,14 @@ struct PathMetadata {
     is_hdr: bool,
 }
 
+type RawMonitorEntry = (isize, String, (i32, i32, i32, i32), (i32, i32, i32, i32));
+
 /// Enumerates all active monitors, enriching them with stable `DISPLAYCONFIG` IDs and HDR status.
 pub fn enumerate_displays() -> Vec<DisplayInfo> {
-    let mut raw_monitors: Vec<(isize, String)> = Vec::new();
-    let ptr = (&mut raw_monitors as *mut Vec<(isize, String)>) as LPARAM;
+    let mut raw_monitors: Vec<RawMonitorEntry> = Vec::new();
+    let ptr = (&mut raw_monitors as *mut Vec<RawMonitorEntry>) as LPARAM;
 
-    // SAFETY: `enum_monitor_proc` treats `lparam` strictly as `&mut Vec<(isize, String)>`
+    // SAFETY: `enum_monitor_proc` treats `lparam` strictly as `&mut Vec<RawMonitorEntry>`
     // for the synchronous duration of `EnumDisplayMonitors`.
     unsafe {
         EnumDisplayMonitors(
@@ -59,7 +65,7 @@ pub fn enumerate_displays() -> Vec<DisplayInfo> {
 
     raw_monitors
         .into_iter()
-        .map(|(hmonitor_raw, gdi_device_name)| {
+        .map(|(hmonitor_raw, gdi_device_name, monitor_rect, work_rect)| {
             if let Some(meta) = path_map.get(&gdi_device_name) {
                 DisplayInfo {
                     stable_id: meta.stable_id.clone(),
@@ -70,6 +76,8 @@ pub fn enumerate_displays() -> Vec<DisplayInfo> {
                     },
                     gdi_device_name,
                     hmonitor_raw,
+                    monitor_rect,
+                    work_rect,
                     is_hdr: meta.is_hdr,
                 }
             } else {
@@ -78,6 +86,8 @@ pub fn enumerate_displays() -> Vec<DisplayInfo> {
                     friendly_name: gdi_device_name.clone(),
                     gdi_device_name,
                     hmonitor_raw,
+                    monitor_rect,
+                    work_rect,
                     is_hdr: false,
                 }
             }
@@ -101,9 +111,16 @@ unsafe extern "system" fn enum_monitor_proc(
     let ok = unsafe { GetMonitorInfoW(hmonitor, (&mut info as *mut MONITORINFOEXW).cast()) };
     if ok != 0 {
         let gdi_name = from_wide_null(&info.szDevice);
+        let mon = info.monitorInfo.rcMonitor;
+        let work = info.monitorInfo.rcWork;
         // SAFETY: `lparam` points to `raw_monitors` in `enumerate_displays`.
-        let list = unsafe { &mut *(lparam as *mut Vec<(isize, String)>) };
-        list.push((hmonitor as isize, gdi_name));
+        let list = unsafe { &mut *(lparam as *mut Vec<RawMonitorEntry>) };
+        list.push((
+            hmonitor as isize,
+            gdi_name,
+            (mon.left, mon.top, mon.right, mon.bottom),
+            (work.left, work.top, work.right, work.bottom),
+        ));
     }
     1
 }

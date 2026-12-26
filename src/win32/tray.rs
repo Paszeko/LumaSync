@@ -675,6 +675,10 @@ mod tests {
             blue_light_paused: false,
             estimated_lux: 2400.0,
             solar_elevation_deg: 22.0,
+            base_kelvin: 5800,
+            base_brightness_factor: 0.43,
+            user_blue_paused: false,
+            ddc_user_active: true,
         };
         let ddc = vec![
             (

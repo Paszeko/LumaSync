@@ -294,12 +294,7 @@ pub fn interpolate_hourly(hourly: &[HourlyForecast], now: DateTime<Utc>) -> Opti
             return Some(HourlyForecast {
                 time_utc: now,
                 shortwave_radiation_wm2: lerp(a.shortwave_radiation_wm2, b.shortwave_radiation_wm2),
-                direct_radiation_wm2: lerp(a.direct_radiation_wm2, b.direct_radiation_wm2),
-                diffuse_radiation_wm2: lerp(a.diffuse_radiation_wm2, b.diffuse_radiation_wm2),
-                cloud_cover_pct: lerp(a.cloud_cover_pct, b.cloud_cover_pct),
                 cloud_cover_low_pct: lerp(a.cloud_cover_low_pct, b.cloud_cover_low_pct),
-                cloud_cover_mid_pct: lerp(a.cloud_cover_mid_pct, b.cloud_cover_mid_pct),
-                cloud_cover_high_pct: lerp(a.cloud_cover_high_pct, b.cloud_cover_high_pct),
                 visibility_m: lerp(a.visibility_m, b.visibility_m),
                 weather_code: if t < 0.5 {
                     a.weather_code
@@ -469,12 +464,7 @@ mod tests {
             forecast: HourlyForecast {
                 time_utc: Utc.with_ymd_and_hms(2026, 6, 21, 12, 0, 0).unwrap(),
                 shortwave_radiation_wm2: 360.0,
-                direct_radiation_wm2: 140.0,
-                diffuse_radiation_wm2: 220.0,
-                cloud_cover_pct: 95.0,
                 cloud_cover_low_pct: 0.0,
-                cloud_cover_mid_pct: 10.0,
-                cloud_cover_high_pct: 95.0,
                 visibility_m: 24_000.0,
                 weather_code: 2,
             },
@@ -490,12 +480,7 @@ mod tests {
             forecast: HourlyForecast {
                 time_utc: Utc.with_ymd_and_hms(2026, 12, 6, 13, 30, 0).unwrap(),
                 shortwave_radiation_wm2: 28.0,
-                direct_radiation_wm2: 2.0,
-                diffuse_radiation_wm2: 26.0,
-                cloud_cover_pct: 100.0,
                 cloud_cover_low_pct: 100.0,
-                cloud_cover_mid_pct: 90.0,
-                cloud_cover_high_pct: 60.0,
                 visibility_m: 1500.0,
                 weather_code: 63,
             },
@@ -643,12 +628,7 @@ mod tests {
             forecast: HourlyForecast {
                 time_utc: Utc.with_ymd_and_hms(2026, 6, 21, 14, 0, 0).unwrap(),
                 shortwave_radiation_wm2: 300.0,
-                direct_radiation_wm2: 200.0,
-                diffuse_radiation_wm2: 100.0,
-                cloud_cover_pct: 20.0,
                 cloud_cover_low_pct: 10.0,
-                cloud_cover_mid_pct: 10.0,
-                cloud_cover_high_pct: 0.0,
                 visibility_m: 24_000.0,
                 weather_code: 1,
             },
@@ -665,5 +645,23 @@ mod tests {
         let est = estimate_lux(Some(&dry_after_morning_rain), 45.0);
         assert!(!est.storm_corrected);
         assert!((est.lux - 300.0 * 115.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn parse_forecast_prefers_instant_radiation_with_legacy_fallback() {
+        let both_json = r#"{
+            "hourly": {
+                "time": ["2026-12-25T10:00", "2026-12-25T11:00"],
+                "shortwave_radiation_instant": [56.6, null],
+                "shortwave_radiation": [48.0, 62.0],
+                "cloud_cover_low": [100.0, 90.0],
+                "visibility": [15000.0, 18000.0],
+                "weather_code": [3, 3]
+            }
+        }"#;
+        let parsed = open_meteo::parse_forecast_json(both_json).expect("parsed");
+        assert_eq!(parsed.len(), 2);
+        assert!((parsed[0].shortwave_radiation_wm2 - 56.6).abs() < 1e-6);
+        assert!((parsed[1].shortwave_radiation_wm2 - 62.0).abs() < 1e-6);
     }
 }

@@ -93,6 +93,47 @@ pub struct EngineDecision {
     pub blue_light_paused: bool,
     pub estimated_lux: f64,
     pub solar_elevation_deg: f64,
+    pub base_kelvin: u32,
+    pub base_brightness_factor: f64,
+    pub user_blue_paused: bool,
+    pub ddc_user_active: bool,
+}
+
+impl EngineDecision {
+    /// Computes `(target_kelvin, ddc_active, brightness_factor)` for a specific monitor's
+    /// pause state using the same rules as `DecisionEngine::evaluate`.
+    pub fn profile_for_pause(&self, pause: AutoPauseKind, cfg: &Config) -> (u32, bool, f64) {
+        let target_kelvin = if self.user_blue_paused || pause == AutoPauseKind::ExcludedApp {
+            6500
+        } else if pause == AutoPauseKind::GameOrFullscreen {
+            let game_k = if self.room_light_mode == RoomLightMode::Neutral {
+                cfg.pause.game_kelvin.max(6000)
+            } else {
+                cfg.pause.game_kelvin
+            };
+            self.base_kelvin.max(game_k)
+        } else {
+            self.base_kelvin
+        };
+
+        let (ddc_active, brightness_factor) = if pause == AutoPauseKind::GameOrFullscreen
+            && cfg.pause.boost_ddc_on_pause
+            && self.ddc_user_active
+        {
+            let game_f = match self.room_light_mode {
+                RoomLightMode::Off => cfg.pause.game_brightness_factor,
+                RoomLightMode::Warm => cfg.pause.game_brightness_factor.max(0.75),
+                RoomLightMode::Neutral => cfg.pause.game_brightness_factor.max(0.85),
+            };
+            (true, self.base_brightness_factor.max(game_f))
+        } else {
+            let active =
+                self.ddc_user_active && !(pause.is_paused() && cfg.pause.freeze_ddc_on_pause);
+            (active, self.base_brightness_factor)
+        };
+
+        (target_kelvin, ddc_active, brightness_factor)
+    }
 }
 
 /// Stateful pure-Rust decision engine.
@@ -331,25 +372,10 @@ impl DecisionEngine {
             cfg,
         );
 
-        let target_kelvin = if user_blue_paused || input.auto_pause == AutoPauseKind::ExcludedApp {
+        let base_kelvin = if user_blue_paused {
             6500
-        } else if input.auto_pause == AutoPauseKind::GameOrFullscreen {
-            let game_k = if self.room_light_mode == RoomLightMode::Neutral {
-                cfg.pause.game_kelvin.max(6000)
-            } else {
-                cfg.pause.game_kelvin
-            };
-            effective_scheduled_kelvin.max(game_k)
         } else {
             effective_scheduled_kelvin
-        };
-
-        let should_apply_kelvin = match self.last_applied_kelvin {
-            None => true,
-            Some(prev) => {
-                prev.abs_diff(target_kelvin) >= cfg.circadian.min_kelvin_delta
-                    || (blue_light_paused && prev != target_kelvin)
-            }
         };
 
         // 3. Hardware DDC brightness curve + Room Light Mode floor compensation
@@ -363,19 +389,33 @@ impl DecisionEngine {
             cfg,
         );
 
-        let (ddc_active, brightness_factor) = if input.auto_pause == AutoPauseKind::GameOrFullscreen
-            && cfg.pause.boost_ddc_on_pause
-            && ddc_user_active
-        {
-            let game_f = match self.room_light_mode {
-                RoomLightMode::Off => cfg.pause.game_brightness_factor,
-                RoomLightMode::Warm => cfg.pause.game_brightness_factor.max(0.75),
-                RoomLightMode::Neutral => cfg.pause.game_brightness_factor.max(0.85),
-            };
-            (true, effective_scheduled_factor.max(game_f))
-        } else {
-            let active = ddc_user_active && !(auto_paused && cfg.pause.freeze_ddc_on_pause);
-            (active, effective_scheduled_factor)
+        let mut decision = EngineDecision {
+            theme: self.theme,
+            theme_reason: self.theme_reason,
+            room_light_mode: self.room_light_mode,
+            target_kelvin: base_kelvin,
+            should_apply_kelvin: false,
+            global_brightness_pct: 0,
+            brightness_factor: effective_scheduled_factor,
+            ddc_active: ddc_user_active,
+            blue_light_paused,
+            estimated_lux: input.estimated_lux,
+            solar_elevation_deg: input.solar_elevation_deg,
+            base_kelvin,
+            base_brightness_factor: effective_scheduled_factor,
+            user_blue_paused,
+            ddc_user_active,
+        };
+
+        let (target_kelvin, ddc_active, brightness_factor) =
+            decision.profile_for_pause(input.auto_pause, cfg);
+
+        let should_apply_kelvin = match self.last_applied_kelvin {
+            None => true,
+            Some(prev) => {
+                prev.abs_diff(target_kelvin) >= cfg.circadian.min_kelvin_delta
+                    || (blue_light_paused && prev != target_kelvin)
+            }
         };
 
         let span = f64::from(
@@ -387,23 +427,16 @@ impl DecisionEngine {
             .round()
             .clamp(0.0, 100.0) as u8;
 
-        EngineDecision {
-            theme: self.theme,
-            theme_reason: self.theme_reason,
-            room_light_mode: self.room_light_mode,
-            target_kelvin,
-            should_apply_kelvin,
-            global_brightness_pct,
-            brightness_factor,
-            ddc_active,
-            blue_light_paused,
-            estimated_lux: input.estimated_lux,
-            solar_elevation_deg: input.solar_elevation_deg,
-        }
+        decision.target_kelvin = target_kelvin;
+        decision.should_apply_kelvin = should_apply_kelvin;
+        decision.global_brightness_pct = global_brightness_pct;
+        decision.brightness_factor = brightness_factor;
+        decision.ddc_active = ddc_active;
+        decision
     }
 
     /// Computes per-monitor target brightness applying relative range scaling
-    /// (`min_brightness..=max_brightness`), offset, and deadband.
+    /// (`min_brightness..=max_brightness`), offset, and adaptive deadband.
     /// Returns `Some(pct)` if a DDC write should be dispatched, or `None` if skipped/deadbanded.
     pub fn target_for_monitor(
         &mut self,
@@ -417,9 +450,16 @@ impl DecisionEngine {
         let ov = cfg.find_monitor_override(stable_id, friendly_name);
         let target = compute_monitor_brightness(global_pct, brightness_factor, ov)?;
 
+        // For narrow calibrated ranges (e.g. 5..17% on bright HDR displays), use a 1% deadband
+        // so DLMO evening brightness steps are not swallowed by the default 2% threshold.
+        let effective_min_delta = match ov {
+            Some(m) if m.max_brightness.saturating_sub(m.min_brightness) <= 30 => 1,
+            _ => cfg.ddc.min_delta_percent,
+        };
+
         if !force_sync
             && let Some(&prev) = self.last_monitor_brightness.get(stable_id)
-            && prev.abs_diff(target) < cfg.ddc.min_delta_percent
+            && prev.abs_diff(target) < effective_min_delta
         {
             return None;
         }
@@ -723,6 +763,8 @@ fn time_to_minutes(t: NaiveTime) -> f64 {
 }
 
 /// Normalized brightness factor in `[0.0, 1.0]` (`0.0` = deep night, `1.0` = bright sunny day).
+/// Smoothly continuous across `-6° .. 0° .. golden_hour_elevation_deg` with zero cliff at sunset,
+/// and gently dims below `overcast_ratio` during severe daytime storms (`< 2,000 lx`).
 pub fn compute_brightness_factor(solar_elevation_deg: f64, lux: f64, cfg: &Config) -> f64 {
     let d = &cfg.ddc;
     let span = f64::from(d.sunny_brightness.saturating_sub(d.night_brightness)).max(1.0);
@@ -731,13 +773,22 @@ pub fn compute_brightness_factor(solar_elevation_deg: f64, lux: f64, cfg: &Confi
         .clamp(0.1, 0.9);
 
     if solar_elevation_deg <= -6.0 {
-        0.0
-    } else if solar_elevation_deg <= 0.0 {
-        smooth_cosine((solar_elevation_deg + 6.0) / 6.0) * overcast_ratio
+        return 0.0;
+    }
+
+    // Allow severe daytime storms / deep dusk (< 2,000 lx) to dim gently down to 65% of overcast_ratio,
+    // while >= 2,000 lx gives exact 1.0 * overcast_ratio at the overcast baseline.
+    let low_lux_scale = 0.65 + 0.35 * smooth_cosine(((lux - 200.0) / 1_800.0).clamp(0.0, 1.0));
+    let overcast_base = overcast_ratio * low_lux_scale;
+
+    if solar_elevation_deg <= 0.0 {
+        smooth_cosine((solar_elevation_deg + 6.0) / 6.0) * overcast_base
     } else {
+        let golden_top = cfg.circadian.golden_hour_elevation_deg.max(2.0);
+        let horizon_weight = smooth_cosine((solar_elevation_deg / golden_top).clamp(0.0, 1.0));
         let denom = (35_000.0_f64 / 2_000.0).ln();
-        let u = ((lux.max(500.0) / 2_000.0).ln() / denom).clamp(0.0, 1.0);
-        overcast_ratio + u * (1.0 - overcast_ratio)
+        let sunny_u = ((lux.max(2_000.0) / 2_000.0).ln() / denom).clamp(0.0, 1.0);
+        overcast_base + horizon_weight * sunny_u * (1.0 - overcast_base)
     }
 }
 
@@ -1484,5 +1535,68 @@ mod tests {
             &sched_cfg,
         );
         assert_eq!(exited.room_light_mode, RoomLightMode::Off);
+    }
+
+    #[test]
+    fn brightness_curve_is_continuous_across_sunset_and_dims_severe_storms() {
+        let cfg = Config::default();
+
+        // Sweep solar elevation across golden hour -> civil dusk with bright 12,000 lx sky:
+        // verify zero cliff jump at 0.0 deg.
+        let mut prev = compute_brightness_factor(10.0, 12_000.0, &cfg);
+        let mut elev = 9.8;
+        while elev >= -7.0 {
+            let cur = compute_brightness_factor(elev, 12_000.0, &cfg);
+            let step = (prev - cur).abs();
+            assert!(
+                step < 0.04,
+                "cliff jump at elevation {elev:.1}: prev={prev:.4}, cur={cur:.4}, step={step:.4}"
+            );
+            prev = cur;
+            elev -= 0.2;
+        }
+
+        // Exact anchors preserved:
+        assert_eq!(compute_global_brightness(-10.0, 0.0, &cfg), 20);
+        assert_eq!(compute_global_brightness(25.0, 2_000.0, &cfg), 48);
+        assert_eq!(compute_global_brightness(45.0, 40_000.0, &cfg), 85);
+
+        // Severe daytime storm (< 2,000 lx, e.g. 600 lx) dims gently below overcast baseline (48%).
+        let storm_pct = compute_global_brightness(25.0, 600.0, &cfg);
+        assert!(
+            storm_pct < 48 && storm_pct > 25,
+            "expected gentle sub-overcast storm dimming, got {storm_pct}%"
+        );
+    }
+
+    #[test]
+    fn adaptive_deadband_emits_1pct_dlmo_step_on_narrow_hdr_range() {
+        let mut engine = DecisionEngine::new();
+        let mut cfg = Config::default();
+        cfg.ddc.min_delta_percent = 2;
+        cfg.ddc.monitors.push(MonitorDdcOverride {
+            id: "GSM7707".to_string(),
+            friendly_name: "LG HDR 4K".to_string(),
+            enabled: true,
+            min_brightness: 5,
+            max_brightness: 17, // span = 12 <= 30 -> adaptive deadband = 1%
+            offset: 0,
+        });
+
+        // Factor 0.50 -> 5 + 0.50 * 12 = 11%
+        assert_eq!(
+            engine.target_for_monitor("GSM7707", "LG HDR 4K", 52, 0.50, &cfg, false),
+            Some(11)
+        );
+        // Factor 0.42 -> 5 + 0.42 * 12 = 10.04 -> 10% (delta = 1%, emitted despite global 2%)
+        assert_eq!(
+            engine.target_for_monitor("GSM7707", "LG HDR 4K", 47, 0.42, &cfg, false),
+            Some(10)
+        );
+        // Unchanged tick still suppressed
+        assert_eq!(
+            engine.target_for_monitor("GSM7707", "LG HDR 4K", 47, 0.42, &cfg, false),
+            None
+        );
     }
 }

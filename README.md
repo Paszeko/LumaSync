@@ -13,14 +13,14 @@
 
 ---
 
-## 5 Core Pillars
+## 6 Core Pillars
 
 1. **Offline-First Solar & Location Engine**
    - Full NOAA solar elevation, azimuth, sunrise, sunset, and civil twilight (`-6°`) calculator.
    - Configurable coordinates in `config.toml`, one-shot IP geolocation (`Detect Location (IP)` in the tray menu or `auto_detect = true`), and active location displayed directly in the tray menu.
 
 2. **Real-Light Weather Modeling (Open-Meteo + IMGW-PIB)**
-   - Uses **Open-Meteo** 48-hour irradiance & layered cloud forecasts (`shortwave_radiation`, `cloud_cover_low/mid/high`, `visibility`, WMO codes) cached for 48h on disk and **re-interpolated live on every tick** in RAM without extra network traffic.
+   - Uses **Open-Meteo** 48-hour irradiance & layered cloud forecasts (`shortwave_radiation_instant` eliminating the 30-min backward-average lag, `cloud_cover_low`, `visibility`, WMO codes; falls back to legacy `shortwave_radiation` if needed) cached for 48h on disk and **re-interpolated live on every tick** in RAM without extra network traffic.
    - Automatically supplements with **IMGW-PIB** live Polish synoptic observations (nearest station matched via Haversine distance, 75-min TTL + humidity guard) to react quickly to sudden storms.
    - **Schmitt-Trigger Hysteresis:** Switches to Dark Mode if sun `<= 0°` OR daytime illuminance stays below `4,500 lx` for `10 min`; returns to Light Mode only above `8,000 lx` AND sun `> 2°`.
 
@@ -30,11 +30,11 @@
 
 4. **Circadian Blue-Light Filter (16-bit Gamma LUT)**
    - Smooth cosine transitions across golden hour/twilight (`6° -> -6°`, `6500K -> 3600K`), continuous **3-hour pre-sleep DLMO ramp** (Brown et al. 2022 / CIE TN 015:2023) to `2700K`, deep night (`2100K`), and dawn recovery (`6500K`), plus mild daytime warming (`5800K`) during weather-triggered Dark Mode.
-   - Multiplies against each display's captured original calibration LUT (never blind linear overwrite), skips HDR displays (`DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO` — restoring original LUTs on `SDR -> HDR` transitions), uses a Planckian-preserving `3300K` fallback on stock Windows GDI (preventing pink/magenta cast), auto-pauses on fullscreen/D3D or excluded apps (e.g. `Photoshop.exe`), and restores original LUTs immediately on exit, `WM_ENDSESSION`, or panic.
+   - Multiplies against each display's captured original calibration LUT keyed by `stable_id` (resilient to `\\.\DISPLAYx` index swaps on wake), skips HDR displays (`DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO` — restoring original LUTs on `SDR -> HDR` transitions), pre-clamps to a Planckian-preserving `3300K` fallback on stock Windows GDI (preventing pink/magenta cast and wasted kernel calls), supports **per-monitor auto-pause** (`per_monitor = true`) with a configurable **unpause cooldown** (`unpause_delay_secs = 8`) to eliminate launcher/alt-tab flapping, and restores original LUTs immediately on exit, `WM_ENDSESSION`, or panic.
 
 5. **Thread-Isolated Hardware Brightness (DDC/CI)**
-   - Controls physical monitors via `dxva2.dll` VCP `0x10` on a dedicated coalescing `DdcWorker` thread with RAII `PHYSICAL_MONITOR` handle guards, automatic retry on transient I2C/OSD glitches (e.g. `err 0x1f`), and `>= 50 ms` I2C spacing.
-   - Supports **relative per-monitor brightness ranges** (`[min_brightness, max_brightness]` mapped as `0%–100%` of the daily curve) and one-click **`Use Current Brightness as Day Max (100%)`** and **`Use Current Brightness as Night Min (0%)`** calibration from the tray menu.
+   - Controls physical monitors via `dxva2.dll` VCP `0x10` on a dedicated coalescing `DdcWorker` thread with RAII `PHYSICAL_MONITOR` handle guards, automatic retry on transient I2C/OSD glitches (e.g. `err 0x1f`) plus background self-healing `RetryPending` ticks, and `>= 50 ms` I2C spacing.
+   - Uses a **$C^1$-continuous sunset brightness curve** with gentle severe-storm dimming (`< 2,000 lx`), **relative per-monitor brightness ranges** (`[min_brightness, max_brightness]` mapped as `0%–100%` of the daily curve), an **adaptive `1%` deadband** for narrow calibrated ranges (`<= 30%` span, e.g. bright HDR monitors), and one-click **`Use Current Brightness as Day Max (100%)`** and **`Use Current Brightness as Night Min (0%)`** calibration from the tray menu.
    - Handles `WM_DISPLAYCHANGE`, `WM_DEVICECHANGE` (`GUID_DEVINTERFACE_MONITOR`), `GUID_CONSOLE_DISPLAY_STATE` display wake, `WTS_SESSION_UNLOCK`, and `TaskbarCreated` (`explorer.exe` restart) via an 1800 ms debounced reconfiguration pipeline.
 
 6. **Light Room Mode (Evening/Night Ceiling Light Switch)**

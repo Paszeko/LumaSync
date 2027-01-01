@@ -15,6 +15,29 @@ $runKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
 Write-Host "Installing LumaSync to $installDir ..." -ForegroundColor Cyan
 New-Item -ItemType Directory -Force -Path $installDir | Out-Null
 
+# Stage new binary into a temp file BEFORE closing the running instance so failed downloads
+# never leave the user without a working executable.
+$tmpExe = "$exePath.tmp"
+if (Test-Path $tmpExe) {
+    Remove-Item -Path $tmpExe -Force -ErrorAction SilentlyContinue
+}
+$localRelease = if ($PSScriptRoot) { Join-Path $PSScriptRoot "target\release\lumasync.exe" } else { "" }
+if ($localRelease -and (Test-Path $localRelease)) {
+    Write-Host "Using local build: $localRelease"
+    Copy-Item -Path $localRelease -Destination $tmpExe -Force
+} else {
+    $downloadUrl = "https://github.com/$repo/releases/latest/download/lumasync.exe"
+    Write-Host "Downloading latest release from $downloadUrl ..."
+    Invoke-WebRequest -Uri $downloadUrl -OutFile $tmpExe -UseBasicParsing
+}
+
+if (-not ((Test-Path $tmpExe) -and ((Get-Item $tmpExe).Length -gt 100KB))) {
+    if (Test-Path $tmpExe) {
+        Remove-Item -Path $tmpExe -Force -ErrorAction SilentlyContinue
+    }
+    throw "Downloaded LumaSync binary is missing or invalid; existing installation was left untouched."
+}
+
 # Gracefully close any running instance so gamma LUTs restore cleanly
 try {
     Add-Type -TypeDefinition @"
@@ -37,16 +60,7 @@ public class LumaSyncCloser {
 Get-Process -Name "lumasync" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 Start-Sleep -Milliseconds 250
 
-# Prefer local release build if running from the repository; otherwise download latest GitHub Release
-$localRelease = if ($PSScriptRoot) { Join-Path $PSScriptRoot "target\release\lumasync.exe" } else { "" }
-if ($localRelease -and (Test-Path $localRelease)) {
-    Write-Host "Using local build: $localRelease"
-    Copy-Item -Path $localRelease -Destination $exePath -Force
-} else {
-    $downloadUrl = "https://github.com/$repo/releases/latest/download/lumasync.exe"
-    Write-Host "Downloading latest release from $downloadUrl ..."
-    Invoke-WebRequest -Uri $downloadUrl -OutFile $exePath -UseBasicParsing
-}
+Move-Item -Path $tmpExe -Destination $exePath -Force
 
 # Register per-user autostart (no admin required)
 Set-ItemProperty -Path $runKey -Name "LumaSync" -Value "`"$exePath`""

@@ -76,13 +76,20 @@ fn main() {
         log::warn!("{err}");
     }
 
-    // 4. Optional one-shot IP geolocation if enabled.
+    // 4. Optional one-shot IP geolocation: Windows reads only local cache here and defers
+    //    network lookup to `WeatherWorker` so the tray icon appears immediately.
+    #[cfg(windows)]
+    let mut needs_async_loc_detect = false;
     if cfg.location.auto_detect {
         let loc_cache = config::default_cache_dir().join("location_cache.json");
-        if let Some(coords) = weather::open_meteo::detect_location_once(
+        #[cfg(windows)]
+        let coords = weather::open_meteo::load_cached_location_sync(&loc_cache);
+        #[cfg(unix)]
+        let coords = weather::open_meteo::detect_location_once(
             &weather::http::PlatformHttpClient::default(),
             &loc_cache,
-        ) {
+        );
+        if let Some(coords) = coords {
             cfg.location.latitude = coords.latitude;
             cfg.location.longitude = coords.longitude;
             if let Some(city) = coords.city {
@@ -94,6 +101,11 @@ fn main() {
                 cfg.location.latitude,
                 cfg.location.longitude
             );
+        } else {
+            #[cfg(windows)]
+            {
+                needs_async_loc_detect = true;
+            }
         }
     }
 
@@ -105,7 +117,7 @@ fn main() {
     );
 
     #[cfg(windows)]
-    if let Err(err) = win32::events::run_message_loop(cfg) {
+    if let Err(err) = win32::events::run_message_loop(cfg, needs_async_loc_detect) {
         log::error!("Fatal Win32 loop error: {err}");
         win32::gamma::restore_all_original_ramps();
     }

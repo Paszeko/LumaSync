@@ -137,17 +137,17 @@ fn parse_open_meteo_time(raw: &str) -> Option<DateTime<Utc>> {
         .ok()
 }
 
-/// Performs one-shot IP geolocation if `cache_path` does not already contain cached coordinates.
-pub fn detect_location_once(client: &dyn HttpClient, cache_path: &Path) -> Option<GeoCoordinates> {
-    if let Ok(raw) = fs::read_to_string(cache_path)
-        && let Ok(coords) = serde_json::from_str::<GeoCoordinates>(&raw)
-        && coords.latitude.is_finite()
-        && coords.longitude.is_finite()
-    {
-        return Some(coords);
-    }
+/// Reads cached IP geolocation strictly from disk (`<1 ms`, zero HTTP traffic).
+pub fn load_cached_location_sync(cache_path: &Path) -> Option<GeoCoordinates> {
+    let raw = fs::read_to_string(cache_path).ok()?;
+    let coords = serde_json::from_str::<GeoCoordinates>(&raw).ok()?;
+    (coords.latitude.is_finite() && coords.longitude.is_finite()).then_some(coords)
+}
 
-    detect_location_fresh(client, cache_path)
+/// Performs one-shot IP geolocation if `cache_path` does not already contain cached coordinates.
+#[cfg_attr(windows, allow(dead_code))]
+pub fn detect_location_once(client: &dyn HttpClient, cache_path: &Path) -> Option<GeoCoordinates> {
+    load_cached_location_sync(cache_path).or_else(|| detect_location_fresh(client, cache_path))
 }
 
 /// Queries IP geolocation unconditionally (preferring HTTPS) and updates `cache_path`.

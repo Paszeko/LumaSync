@@ -59,10 +59,59 @@ pub struct CachedForecastPayload {
     imgw: Option<ImgwObservation>,
 }
 
+/// Refresh cadence (minutes) for daytime Polish IMGW-PIB observations inside the 150-min
+/// Open-Meteo forecast cycle so storm observations do not expire mid-cycle.
+pub const IMGW_REFRESH_MINUTES: i64 = 60;
+
+/// Concise telemetry status describing the active weather data source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub enum WeatherSourceStatus {
+    OpenMeteoWithImgw,
+    OpenMeteoOnly,
+    Cached,
+    Offline,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl WeatherSourceStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::OpenMeteoWithImgw => "Open-Meteo + IMGW",
+            Self::OpenMeteoOnly => "Open-Meteo",
+            Self::Cached => "Cached",
+            Self::Offline => "Offline",
+        }
+    }
+}
+
 impl CachedForecastPayload {
     /// Checks whether this payload matches `(lat, lon)` within ~5 km.
     pub fn matches_location(&self, lat: f64, lon: f64) -> bool {
         (self.latitude - lat).abs() < 0.05 && (self.longitude - lon).abs() < 0.05
+    }
+
+    /// Returns `true` when attached IMGW-PIB observations are still within the 75-minute TTL.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn has_fresh_imgw(&self, now: DateTime<Utc>) -> bool {
+        fresh_imgw(self, now).is_some()
+    }
+
+    /// Returns `true` when the Open-Meteo forecast bundle is still younger than `refresh_interval_minutes`.
+    pub fn is_within_refresh_window(&self, now: DateTime<Utc>, cfg: &Config) -> bool {
+        let max_age = Duration::minutes(i64::from(cfg.weather.refresh_interval_minutes));
+        (now - self.fetched_at_utc) < max_age
+    }
+
+    /// Returns `true` when Polish IMGW-PIB live observations should be refreshed mid-cycle.
+    pub fn needs_imgw_refresh(&self, lat: f64, lon: f64, now: DateTime<Utc>, cfg: &Config) -> bool {
+        if !cfg.weather.enable_imgw_poland || !is_in_poland(lat, lon) {
+            return false;
+        }
+        match self.imgw_fetched_at_utc {
+            None => true,
+            Some(stamp) => (now - stamp) >= Duration::minutes(IMGW_REFRESH_MINUTES),
+        }
     }
 
     /// Interpolates the 48h hourly array at live `now` and attaches IMGW only if within TTL.
@@ -152,6 +201,7 @@ impl<C: HttpClient> CachedWeatherProvider<C> {
 
     /// Refreshes the 48h forecast bundle when stale or forced, falling back to cached disk/RAM
     /// data if the network is unavailable. Returns `(payload, from_cache)`.
+    #[cfg(test)]
     pub fn refresh_payload(
         &self,
         lat: f64,
@@ -160,11 +210,29 @@ impl<C: HttpClient> CachedWeatherProvider<C> {
         cfg: &Config,
         force_refresh: bool,
     ) -> Option<(CachedForecastPayload, bool)> {
-        if !cfg.weather.enabled {
-            return None;
-        }
+        let (payload, network_ok) =
+            self.refresh_payload_with_solar(lat, lon, now, 10.0, cfg, force_refresh);
+        payload.map(|p| {
+            let from_cache = !network_ok || p.fetched_at_utc != now;
+            (p, from_cache)
+        })
+    }
 
-        let max_age = Duration::minutes(i64::from(cfg.weather.refresh_interval_minutes));
+    /// Refreshes Open-Meteo when stale (or forced) and independently refreshes Polish IMGW-PIB
+    /// observations every 60 minutes while `solar_elevation_deg > -6.0`.
+    /// Returns `(payload_if_available, network_ok)`.
+    pub fn refresh_payload_with_solar(
+        &self,
+        lat: f64,
+        lon: f64,
+        now: DateTime<Utc>,
+        solar_elevation_deg: f64,
+        cfg: &Config,
+        force_refresh: bool,
+    ) -> (Option<CachedForecastPayload>, bool) {
+        if !cfg.weather.enabled {
+            return (None, true);
+        }
 
         let mut cached = self
             .ram_cache
@@ -174,14 +242,39 @@ impl<C: HttpClient> CachedWeatherProvider<C> {
             .or_else(|| self.load_disk_cache());
 
         let is_fresh = cached.as_ref().is_some_and(|c| {
-            !force_refresh && c.matches_location(lat, lon) && (now - c.fetched_at_utc) < max_age
+            !force_refresh && c.matches_location(lat, lon) && c.is_within_refresh_window(now, cfg)
         });
 
-        let mut from_cache = is_fresh;
-        if !is_fresh {
+        let mut network_ok = true;
+        if is_fresh {
+            if let Some(mut payload) = cached.clone()
+                && solar_elevation_deg > -6.0
+                && payload.needs_imgw_refresh(lat, lon, now, cfg)
+            {
+                match fetch_nearest_observation(&self.client, lat, lon, &self.station_cache_path())
+                {
+                    Ok(obs) => {
+                        payload.imgw = Some(obs);
+                        payload.imgw_fetched_at_utc = Some(now);
+                        self.save_disk_cache(&payload);
+                        if let Ok(mut guard) = self.ram_cache.lock() {
+                            *guard = Some(payload.clone());
+                        }
+                        cached = Some(payload);
+                    }
+                    Err(err) => {
+                        log::warn!("IMGW-PIB mid-cycle refresh skipped: {err}");
+                        network_ok = false;
+                    }
+                }
+            }
+        } else {
             match fetch_forecast(&self.client, lat, lon) {
                 Ok(hourly) => {
-                    let imgw = if cfg.weather.enable_imgw_poland && is_in_poland(lat, lon) {
+                    let should_fetch_imgw = cfg.weather.enable_imgw_poland
+                        && is_in_poland(lat, lon)
+                        && (solar_elevation_deg > -6.0 || force_refresh);
+                    let imgw = if should_fetch_imgw {
                         match fetch_nearest_observation(
                             &self.client,
                             lat,
@@ -211,22 +304,18 @@ impl<C: HttpClient> CachedWeatherProvider<C> {
                         *guard = Some(payload.clone());
                     }
                     cached = Some(payload);
-                    from_cache = false;
                 }
                 Err(err) => {
                     log::warn!(
                         "Weather refresh failed ({err}); attempting cached forecast fallback"
                     );
-                    from_cache = true;
+                    network_ok = false;
                 }
             }
         }
 
-        let payload = cached?;
-        if !payload.matches_location(lat, lon) {
-            return None;
-        }
-        Some((payload, from_cache))
+        let valid = cached.filter(|p| p.matches_location(lat, lon));
+        (valid, network_ok)
     }
 
     fn weather_cache_path(&self) -> PathBuf {
@@ -663,5 +752,48 @@ mod tests {
         assert_eq!(parsed.len(), 2);
         assert!((parsed[0].shortwave_radiation_wm2 - 56.6).abs() < 1e-6);
         assert!((parsed[1].shortwave_radiation_wm2 - 62.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn imgw_refreshes_mid_cycle_without_refetching_open_meteo() {
+        let dir = std::env::temp_dir().join(format!(
+            "lumasync_imgw_cycle_{}_{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let mut map = HashMap::new();
+        map.insert(
+            "open-meteo.com".to_string(),
+            Ok(SAMPLE_OPEN_METEO_JSON.to_string()),
+        );
+        map.insert("imgw.pl".to_string(), Ok(SAMPLE_IMGW_JSON.to_string()));
+
+        let provider = CachedWeatherProvider::new(MockHttpClient::new(map), dir.clone());
+        let cfg = Config::default();
+
+        // 1. Initial daytime fetch -> 1 Open-Meteo + 1 IMGW = 2 calls
+        let t0 = Utc.with_ymd_and_hms(2026, 6, 21, 11, 0, 0).unwrap();
+        let (p0, ok0) =
+            provider.refresh_payload_with_solar(52.2297, 21.0122, t0, 20.0, &cfg, false);
+        assert!(ok0);
+        assert!(p0.is_some());
+        assert_eq!(provider.client.calls.load(Ordering::SeqCst), 2);
+
+        // 2. +65 min daytime -> Open-Meteo stays fresh, only IMGW refreshes (total = 3 calls)
+        let t1 = t0 + Duration::minutes(65);
+        let (p1, ok1) =
+            provider.refresh_payload_with_solar(52.2297, 21.0122, t1, 20.0, &cfg, false);
+        assert!(ok1);
+        assert!(p1.expect("p1").has_fresh_imgw(t1));
+        assert_eq!(provider.client.calls.load(Ordering::SeqCst), 3);
+
+        // 3. +130 min nighttime (elev -15 deg) -> neither Open-Meteo nor IMGW called (total still 3)
+        let t2 = t0 + Duration::minutes(130);
+        let (_, ok2) =
+            provider.refresh_payload_with_solar(52.2297, 21.0122, t2, -15.0, &cfg, false);
+        assert!(ok2);
+        assert_eq!(provider.client.calls.load(Ordering::SeqCst), 3);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

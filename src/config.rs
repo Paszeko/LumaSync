@@ -89,6 +89,8 @@ overcast_brightness = 48               # 40-55%
 night_brightness = 20                  # 15-25%
 min_delta_percent = 2                  # Deadband against I2C spam & NVRAM wear
 min_command_spacing_ms = 60            # Minimum spacing (>= 50 ms) between I2C calls
+software_dim_unsupported = false       # Opt-in software LUT dimming for non-DDC monitors
+software_dim_min = 0.60                # Minimum LUT luminance scalar at night (0.45-0.95)
 
 # Optional per-monitor DDC profiles keyed by DISPLAYCONFIG monitorDevicePath
 # [[ddc.monitors]]
@@ -270,6 +272,8 @@ pub struct DdcConfig {
     pub night_brightness: u8,
     pub min_delta_percent: u8,
     pub min_command_spacing_ms: u32,
+    pub software_dim_unsupported: bool,
+    pub software_dim_min: f64,
     pub monitors: Vec<MonitorDdcOverride>,
 }
 
@@ -420,6 +424,8 @@ impl Default for DdcConfig {
             night_brightness: 20,
             min_delta_percent: 2,
             min_command_spacing_ms: 60,
+            software_dim_unsupported: false,
+            software_dim_min: 0.60,
             monitors: Vec::new(),
         }
     }
@@ -569,6 +575,11 @@ impl Config {
             .min(self.ddc.overcast_brightness.max(1));
         self.ddc.min_delta_percent = self.ddc.min_delta_percent.clamp(1, 25);
         self.ddc.min_command_spacing_ms = self.ddc.min_command_spacing_ms.clamp(50, 2000);
+        if !self.ddc.software_dim_min.is_finite() {
+            self.ddc.software_dim_min = 0.60;
+        } else {
+            self.ddc.software_dim_min = self.ddc.software_dim_min.clamp(0.45, 0.95);
+        }
 
         for m in &mut self.ddc.monitors {
             m.min_brightness = m.min_brightness.min(100);

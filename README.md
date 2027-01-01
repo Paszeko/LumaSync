@@ -17,24 +17,25 @@
 
 1. **Offline-First Solar & Location Engine**
    - Full NOAA solar elevation, azimuth, sunrise, sunset, and civil twilight (`-6°`) calculator.
-   - Configurable coordinates in `config.toml`, one-shot IP geolocation (`Detect Location (IP)` in the tray menu or `auto_detect = true`), and active location displayed directly in the tray menu.
+   - Configurable coordinates in `config.toml`, non-blocking startup geolocation (`load_cached_location_sync` + background `Detect Location (IP)` via `auto_detect = true`), and active location + weather source status displayed directly in the tray menu.
 
 2. **Real-Light Weather Modeling (Open-Meteo + IMGW-PIB)**
    - Uses **Open-Meteo** 48-hour irradiance & layered cloud forecasts (`shortwave_radiation_instant` eliminating the 30-min backward-average lag, `cloud_cover_low`, `visibility`, WMO codes; falls back to legacy `shortwave_radiation` if needed) cached for 48h on disk and **re-interpolated live on every tick** in RAM without extra network traffic.
-   - Automatically supplements with **IMGW-PIB** live Polish synoptic observations (nearest station matched via Haversine distance, 75-min TTL + humidity guard) to react quickly to sudden storms.
+   - Automatically supplements with **IMGW-PIB** live Polish synoptic observations (nearest station matched via Haversine distance, 75-min TTL + humidity guard), refreshed every **60 minutes during daylight** (`solar > -6°`) with wake-resilient UTC tracking and exponential retry backoff (`15s / 60s / 300s`).
    - **Schmitt-Trigger Hysteresis:** Switches to Dark Mode if sun `<= 0°` OR daytime illuminance stays below `4,500 lx` for `10 min`; returns to Light Mode only above `8,000 lx` AND sun `> 2°`.
 
 3. **Windows Theme & Wallpaper Control**
    - Writes `AppsUseLightTheme` and `SystemUsesLightTheme` in `HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize` and broadcasts `WM_SETTINGCHANGE` (`"ImmersiveColorSet"`).
-   - Optional Light/Dark desktop wallpaper switching via `SystemParametersInfoW`.
+   - Optional Light/Dark desktop wallpaper switching via `SystemParametersInfoW` (including re-applying immediately on `Reload config.toml`).
 
 4. **Circadian Blue-Light Filter (16-bit Gamma LUT)**
-   - Smooth cosine transitions across golden hour/twilight (`6° -> -6°`, `6500K -> 3600K`), continuous **3-hour pre-sleep DLMO ramp** (Brown et al. 2022 / CIE TN 015:2023) to `2700K`, deep night (`2100K`), and dawn recovery (`6500K`), plus mild daytime warming (`5800K`) during weather-triggered Dark Mode.
-   - Multiplies against each display's captured original calibration LUT keyed by `stable_id` (resilient to `\\.\DISPLAYx` index swaps on wake), skips HDR displays (`DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO` — restoring original LUTs on `SDR -> HDR` transitions), pre-clamps to a Planckian-preserving `3300K` fallback on stock Windows GDI (preventing pink/magenta cast and wasted kernel calls), supports **per-monitor auto-pause** (`per_monitor = true`) with a configurable **unpause cooldown** (`unpause_delay_secs = 8`) to eliminate launcher/alt-tab flapping, and restores original LUTs immediately on exit, `WM_ENDSESSION`, or panic.
+   - Smooth cosine transitions across golden hour/twilight (`6° -> -6°`, `6500K -> 3600K`) with sunset-continuous overcast and Light Room curves (zero upward Kelvin jumps), continuous **3-hour pre-sleep DLMO ramp** (Brown et al. 2022 / CIE TN 015:2023) to `2700K`, deep night (`2100K`), and dawn recovery (`6500K`), plus mild daytime warming (`5800K`) during weather-triggered Dark Mode.
+   - Runs **Per-Monitor DPI Awareness V2** with an anti-aliased native-`SM_CXSMICON` tray icon, per-monitor live telemetry rows, **Windows Night Light conflict warning** (1-click link to disable), multiplies against each display's captured original calibration LUT keyed by `stable_id`, skips HDR displays (`DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO` — restoring original LUTs on `SDR -> HDR`), pre-clamps to a Planckian-preserving `3300K` fallback on stock Windows GDI, supports **multi-point per-monitor auto-pause** (`per_monitor = true`, center + 20% + 80% probing with focused-monitor fallback and `unpause_delay_secs = 8` cooldown), and restores original LUTs immediately on exit, `WM_ENDSESSION`, or panic.
 
-5. **Thread-Isolated Hardware Brightness (DDC/CI)**
+5. **Thread-Isolated Hardware Brightness (DDC/CI) & Opt-In Software Dimming**
    - Controls physical monitors via `dxva2.dll` VCP `0x10` on a dedicated coalescing `DdcWorker` thread with RAII `PHYSICAL_MONITOR` handle guards, automatic retry on transient I2C/OSD glitches (e.g. `err 0x1f`) plus background self-healing `RetryPending` ticks, and `>= 50 ms` I2C spacing.
    - Uses a **$C^1$-continuous sunset brightness curve** with gentle severe-storm dimming (`< 2,000 lx`), **relative per-monitor brightness ranges** (`[min_brightness, max_brightness]` mapped as `0%–100%` of the daily curve), an **adaptive `1%` deadband** for narrow calibrated ranges (`<= 30%` span, e.g. bright HDR monitors), and one-click **`Use Current Brightness as Day Max (100%)`** and **`Use Current Brightness as Night Min (0%)`** calibration from the tray menu.
+   - Optional **`Software Dimming for Non-DDC Monitors`** (`ddc.software_dim_unsupported`, default `false`) applies safe GDI LUT dimming (`software_dim_min = 0.60`, respecting stock GDI channel floors) to monitors without DDC/CI.
    - Handles `WM_DISPLAYCHANGE`, `WM_DEVICECHANGE` (`GUID_DEVINTERFACE_MONITOR`), `GUID_CONSOLE_DISPLAY_STATE` display wake, `WTS_SESSION_UNLOCK`, and `TaskbarCreated` (`explorer.exe` restart) via an 1800 ms debounced reconfiguration pipeline.
 
 6. **Light Room Mode (Evening/Night Ceiling Light Switch)**
@@ -49,7 +50,7 @@
 ## Installation (Windows, macOS & Linux)
 
 ### Windows 10/11 (x64) — PowerShell
-Installs `lumasync.exe` to `%LOCALAPPDATA%\LumaSync\`, adds a Start Menu shortcut, enables `Start with Windows`, and launches LumaSync:
+Atomically downloads and verifies `lumasync.exe` before updating `%LOCALAPPDATA%\LumaSync\`, adds a Start Menu shortcut, enables `Start with Windows`, and launches LumaSync:
 ```powershell
 irm https://raw.githubusercontent.com/Paszeko/LumaSync/main/install.ps1 | iex
 ```

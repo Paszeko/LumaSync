@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use chrono::{Local, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, Local, Utc};
 
 use crate::config::{Config, default_config_path, load_or_create_at};
 use crate::engine::{AutoPauseKind, DecisionEngine, EvalInput, Theme};
@@ -116,9 +116,10 @@ pub fn run_daemon(mut cfg: Config) {
     engine.set_room_light_mode_from_config(cfg.room_light.mode);
     let mut last_theme: Option<Theme> = None;
     let mut last_pause = AutoPauseKind::None;
-    let mut last_weather_fetch = Instant::now()
-        .checked_sub(Duration::from_secs(24 * 3600))
-        .unwrap_or_else(Instant::now);
+    let mut last_weather_utc: Option<DateTime<Utc>> = None;
+    let mut weather_retry_after: Option<Instant> = None;
+    let mut retry_attempt: u8 = 0;
+    const RETRY_BACKOFF_SECS: [u64; 3] = [15, 60, 300];
     let mut cached_payload =
         provider.load_cached_payload_sync(cfg.location.latitude, cfg.location.longitude, &cfg);
 
@@ -140,12 +141,21 @@ pub fn run_daemon(mut cfg: Config) {
             if let Some(msg) = err {
                 log::warn!("Config reload error: {msg}");
             } else {
+                let weather_restarted = (new_cfg.location.latitude - cfg.location.latitude).abs()
+                    > 0.01
+                    || (new_cfg.location.longitude - cfg.location.longitude).abs() > 0.01
+                    || (!cfg.weather.enabled && new_cfg.weather.enabled);
                 set_log_level(parse_log_level(&new_cfg.general.log_level));
                 engine.last_active_room_preset = new_cfg.room_light.default_preset;
                 engine.set_room_light_mode_from_config(new_cfg.room_light.mode);
                 cfg = new_cfg;
                 last_theme = None;
                 engine.clear_ddc_deadband_cache();
+                if weather_restarted {
+                    last_weather_utc = None;
+                    weather_retry_after = None;
+                    retry_attempt = 0;
+                }
                 log::info!(
                     "Reloaded config.toml via SIGHUP (room={})",
                     cfg.room_light.mode.short_label()
@@ -155,24 +165,42 @@ pub fn run_daemon(mut cfg: Config) {
 
         let utc_now = Utc::now();
         let local_time = Local::now().time();
-
-        let refresh_every =
-            Duration::from_secs(u64::from(cfg.weather.refresh_interval_minutes) * 60);
-        if cfg.weather.enabled && last_weather_fetch.elapsed() >= refresh_every {
-            cached_payload = provider
-                .refresh_payload(
-                    cfg.location.latitude,
-                    cfg.location.longitude,
-                    utc_now,
-                    &cfg,
-                    false,
-                )
-                .map(|(payload, _)| payload);
-            last_weather_fetch = Instant::now();
-        }
-
         let solar =
             calculate_solar_position(utc_now, cfg.location.latitude, cfg.location.longitude);
+
+        let refresh_due = last_weather_utc.is_none_or(|t| {
+            (utc_now - t)
+                >= ChronoDuration::minutes(i64::from(cfg.weather.refresh_interval_minutes))
+        });
+        let imgw_due = solar.elevation_deg > -6.0
+            && cached_payload.as_ref().is_some_and(|p| {
+                p.needs_imgw_refresh(cfg.location.latitude, cfg.location.longitude, utc_now, &cfg)
+            });
+        let retry_ready = weather_retry_after.is_none_or(|when| Instant::now() >= when);
+        if cfg.weather.enabled && retry_ready && (refresh_due || imgw_due) {
+            let (payload, network_ok) = provider.refresh_payload_with_solar(
+                cfg.location.latitude,
+                cfg.location.longitude,
+                utc_now,
+                solar.elevation_deg,
+                &cfg,
+                false,
+            );
+            if payload.is_some() {
+                cached_payload = payload;
+            }
+            if network_ok {
+                last_weather_utc = Some(utc_now);
+                weather_retry_after = None;
+                retry_attempt = 0;
+            } else {
+                let idx = (retry_attempt as usize).min(RETRY_BACKOFF_SECS.len() - 1);
+                weather_retry_after =
+                    Some(Instant::now() + Duration::from_secs(RETRY_BACKOFF_SECS[idx]));
+                retry_attempt = retry_attempt.saturating_add(1);
+            }
+        }
+
         let live_sample = if cfg.weather.enabled {
             cached_payload.as_ref().and_then(|p| {
                 p.sample_at(cfg.location.latitude, cfg.location.longitude, utc_now, true)

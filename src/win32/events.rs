@@ -3,13 +3,13 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use chrono::{Duration as ChronoDuration, Local, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, Local, Utc};
 use windows_sys::Win32::Foundation::{
     CloseHandle, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
@@ -28,6 +28,9 @@ use windows_sys::Win32::System::Threading::{
     OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
+use windows_sys::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey};
 use windows_sys::Win32::UI::Shell::{
     QUNS_BUSY, QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState,
@@ -48,7 +51,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 use windows_sys::core::GUID;
 
-use crate::color::GDI_SAFE_MIN_KELVIN;
+use crate::color::{GDI_SAFE_MIN_KELVIN, kelvin_to_rgb};
 use crate::config::{
     Config, RoomLightMode, ThemeMode, default_cache_dir, default_config_path, load_or_create_at,
     parse_hotkey_spec, save_config_at,
@@ -59,24 +62,30 @@ use crate::solar::calculate_solar_position;
 use crate::weather::http::WinHttpClient;
 use crate::weather::imgw::{is_in_poland, nearest_station};
 use crate::weather::open_meteo::{GeoCoordinates, detect_location_fresh};
-use crate::weather::{CachedForecastPayload, CachedWeatherProvider, WeatherSample, estimate_lux};
+use crate::weather::{
+    CachedForecastPayload, CachedWeatherProvider, WeatherSample, WeatherSourceStatus, estimate_lux,
+};
 
 use super::autostart;
-use super::ddc::{CalibrationKind, DdcCommand, DdcWorkerHandle, Win32DdcBackend, WorkerOptions};
+use super::ddc::{
+    CalibrationKind, DdcCommand, DdcStatus, DdcWorkerHandle, Win32DdcBackend, WorkerOptions,
+};
 use super::display_topology::{DisplayInfo, enumerate_displays};
 use super::gamma::{
-    GammaApplyReport, RampState, apply_per_display_kelvin, is_extended_gamma_range_enabled,
-    launch_unlock_gdi_gamma_uac, restore_all_original_ramps, restore_original_for_display,
+    GammaApplyReport, RampState, apply_per_display_kelvin, compute_software_dim_scale,
+    is_extended_gamma_range_enabled, is_windows_night_light_active, launch_unlock_gdi_gamma_uac,
+    open_windows_night_light_settings, restore_all_original_ramps, restore_original_for_display,
 };
 use super::theme::{apply_windows_theme, read_current_windows_theme};
 use super::tray::{
     CMD_BLUE_ACTIVE, CMD_BLUE_DISABLED, CMD_BLUE_PAUSE_1H, CMD_BLUE_PAUSE_DAWN,
     CMD_BLUE_UNLOCK_GDI, CMD_DDC_AUTO, CMD_DDC_CALIBRATE_CURRENT, CMD_DDC_CALIBRATE_NIGHT_MIN,
-    CMD_DDC_DISABLED, CMD_DDC_PAUSE_1H, CMD_DETECT_LOCATION, CMD_EXIT, CMD_OPEN_CONFIG,
-    CMD_OPEN_LOG, CMD_REFRESH_ALL, CMD_RELOAD_CONFIG, CMD_ROOM_AUTO_RESET, CMD_ROOM_NEUTRAL,
-    CMD_ROOM_OFF, CMD_ROOM_SCHEDULE, CMD_ROOM_TOGGLE, CMD_ROOM_WARM, CMD_THEME_AUTO,
-    CMD_THEME_DARK, CMD_THEME_LIGHT, CMD_TOGGLE_AUTOSTART, TrayHandle, TrayMenuState,
-    format_tray_tooltip, open_file_in_shell, show_context_menu,
+    CMD_DDC_DISABLED, CMD_DDC_PAUSE_1H, CMD_DDC_SOFTWARE_DIM, CMD_DETECT_LOCATION, CMD_EXIT,
+    CMD_OPEN_CONFIG, CMD_OPEN_LOG, CMD_OPEN_NIGHT_LIGHT, CMD_REFRESH_ALL, CMD_RELOAD_CONFIG,
+    CMD_ROOM_AUTO_RESET, CMD_ROOM_NEUTRAL, CMD_ROOM_OFF, CMD_ROOM_SCHEDULE, CMD_ROOM_TOGGLE,
+    CMD_ROOM_WARM, CMD_THEME_AUTO, CMD_THEME_DARK, CMD_THEME_LIGHT, CMD_TOGGLE_AUTOSTART,
+    MonitorTrayLine, TrayHandle, TrayMenuState, format_tray_tooltip, open_file_in_shell,
+    show_context_menu, show_info_message,
 };
 use super::{
     WM_APP_DDC_CALIBRATED, WM_APP_DDC_STATUS, WM_APP_LOCATION_READY, WM_APP_TRAY,
@@ -92,6 +101,9 @@ const TIMER_GAMMA_RAMP_ID: usize = 4;
 const TIMER_FG_DEBOUNCE_ID: usize = 5;
 const TIMER_GAMMA_VERIFY_ID: usize = 6;
 const TIMER_UNPAUSE_COOLDOWN_ID: usize = 7;
+const TIMER_WEATHER_RETRY_ID: usize = 8;
+
+const WEATHER_RETRY_BACKOFF_MS: [u32; 3] = [15_000, 60_000, 300_000];
 
 const HOTKEY_ROOM_TOGGLE_ID: i32 = 1;
 
@@ -127,7 +139,12 @@ static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
 
 #[derive(Debug, Clone, Copy)]
 enum WeatherCommand {
-    Fetch { lat: f64, lon: f64, force: bool },
+    Fetch {
+        lat: f64,
+        lon: f64,
+        solar_elev: f64,
+        force: bool,
+    },
     DetectLocation,
     Shutdown,
 }
@@ -137,7 +154,8 @@ struct WeatherWorkerHandle {
     latest_payload: Arc<Mutex<Option<CachedForecastPayload>>>,
     detected_location: Arc<Mutex<Option<GeoCoordinates>>>,
     cfg_snapshot: Arc<Mutex<Config>>,
-    done: Arc<std::sync::atomic::AtomicBool>,
+    last_fetch_ok: Arc<AtomicBool>,
+    done: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
 }
 
@@ -147,11 +165,13 @@ impl WeatherWorkerHandle {
         let latest_payload = Arc::new(Mutex::new(None));
         let detected_location = Arc::new(Mutex::new(None));
         let cfg_snapshot = Arc::new(Mutex::new(initial_cfg));
-        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let last_fetch_ok = Arc::new(AtomicBool::new(true));
+        let done = Arc::new(AtomicBool::new(false));
 
         let payload_bg = Arc::clone(&latest_payload);
         let loc_bg = Arc::clone(&detected_location);
         let cfg_bg = Arc::clone(&cfg_snapshot);
+        let fetch_ok_bg = Arc::clone(&last_fetch_ok);
         let done_bg = Arc::clone(&done);
 
         let join = thread::Builder::new()
@@ -160,24 +180,34 @@ impl WeatherWorkerHandle {
                 let provider = CachedWeatherProvider::with_default_cache(WinHttpClient);
                 let loc_cache = default_cache_dir().join("location_cache.json");
                 while let Ok(cmd) = rx.recv() {
-                    let mut latest_fetch: Option<(f64, f64, bool)> = None;
+                    let mut latest_fetch: Option<(f64, f64, f64, bool)> = None;
                     let mut detect_loc = false;
                     let mut should_stop = false;
 
                     match cmd {
                         WeatherCommand::Shutdown => should_stop = true,
                         WeatherCommand::DetectLocation => detect_loc = true,
-                        WeatherCommand::Fetch { lat, lon, force } => {
-                            latest_fetch = Some((lat, lon, force));
+                        WeatherCommand::Fetch {
+                            lat,
+                            lon,
+                            solar_elev,
+                            force,
+                        } => {
+                            latest_fetch = Some((lat, lon, solar_elev, force));
                         }
                     }
                     while let Ok(next) = rx.try_recv() {
                         match next {
                             WeatherCommand::Shutdown => should_stop = true,
                             WeatherCommand::DetectLocation => detect_loc = true,
-                            WeatherCommand::Fetch { lat, lon, force } => {
-                                let prev_force = latest_fetch.map(|x| x.2).unwrap_or(false);
-                                latest_fetch = Some((lat, lon, prev_force || force));
+                            WeatherCommand::Fetch {
+                                lat,
+                                lon,
+                                solar_elev,
+                                force,
+                            } => {
+                                let prev_force = latest_fetch.map(|x| x.3).unwrap_or(false);
+                                latest_fetch = Some((lat, lon, solar_elev, prev_force || force));
                             }
                         }
                     }
@@ -196,14 +226,22 @@ impl WeatherWorkerHandle {
                         }
                     }
 
-                    if let Some((lat, lon, force)) = latest_fetch {
+                    if let Some((lat, lon, solar_elev, force)) = latest_fetch {
                         let cfg_copy = cfg_bg.lock().ok().map(|g| g.clone());
                         if let Some(cfg_val) = cfg_copy {
-                            let payload = provider
-                                .refresh_payload(lat, lon, Utc::now(), &cfg_val, force)
-                                .map(|(p, _)| p);
-                            if let Ok(mut guard) = payload_bg.lock() {
-                                *guard = payload;
+                            let (payload, network_ok) = provider.refresh_payload_with_solar(
+                                lat,
+                                lon,
+                                Utc::now(),
+                                solar_elev,
+                                &cfg_val,
+                                force,
+                            );
+                            fetch_ok_bg.store(network_ok, Ordering::SeqCst);
+                            if let Some(new_payload) = payload
+                                && let Ok(mut guard) = payload_bg.lock()
+                            {
+                                *guard = Some(new_payload);
                             }
                             // SAFETY: Posting WM_APP_WEATHER_READY to our live message HWND.
                             unsafe {
@@ -220,13 +258,19 @@ impl WeatherWorkerHandle {
             latest_payload,
             detected_location,
             cfg_snapshot,
+            last_fetch_ok,
             done,
             join: Some(join),
         })
     }
 
-    fn request_fetch(&self, lat: f64, lon: f64, force: bool) {
-        let _ = self.tx.send(WeatherCommand::Fetch { lat, lon, force });
+    fn request_fetch(&self, lat: f64, lon: f64, solar_elev: f64, force: bool) {
+        let _ = self.tx.send(WeatherCommand::Fetch {
+            lat,
+            lon,
+            solar_elev,
+            force,
+        });
     }
 
     fn request_detect_location(&self) {
@@ -246,13 +290,58 @@ impl WeatherWorkerHandle {
         }
     }
 
+    fn last_fetch_succeeded(&self) -> bool {
+        self.last_fetch_ok.load(Ordering::SeqCst)
+    }
+
+    fn needs_imgw_refresh(&self, lat: f64, lon: f64, now: DateTime<Utc>, cfg: &Config) -> bool {
+        self.latest_payload
+            .lock()
+            .ok()
+            .and_then(|g| {
+                g.as_ref().map(|p| {
+                    p.matches_location(lat, lon) && p.needs_imgw_refresh(lat, lon, now, cfg)
+                })
+            })
+            .unwrap_or(false)
+    }
+
+    fn source_status(
+        &self,
+        lat: f64,
+        lon: f64,
+        now: DateTime<Utc>,
+        cfg: &Config,
+    ) -> WeatherSourceStatus {
+        if !cfg.weather.enabled {
+            return WeatherSourceStatus::Offline;
+        }
+        let Ok(guard) = self.latest_payload.lock() else {
+            return WeatherSourceStatus::Offline;
+        };
+        let Some(payload) = guard.as_ref() else {
+            return WeatherSourceStatus::Offline;
+        };
+        if !payload.matches_location(lat, lon) {
+            return WeatherSourceStatus::Offline;
+        }
+        if !payload.is_within_refresh_window(now, cfg) || !self.last_fetch_succeeded() {
+            return WeatherSourceStatus::Cached;
+        }
+        if payload.has_fresh_imgw(now) {
+            WeatherSourceStatus::OpenMeteoWithImgw
+        } else {
+            WeatherSourceStatus::OpenMeteoOnly
+        }
+    }
+
     /// Re-interpolates the cached 48h forecast bundle at live `now` in RAM (zero network I/O)
     /// and enforces the 75-minute IMGW TTL on every evaluation tick.
     fn live_sample(
         &self,
         lat: f64,
         lon: f64,
-        now: chrono::DateTime<Utc>,
+        now: DateTime<Utc>,
         weather_enabled: bool,
     ) -> Option<WeatherSample> {
         if !weather_enabled {
@@ -631,6 +720,77 @@ fn query_quns_state() -> Option<i32> {
     (hr >= 0).then_some(state)
 }
 
+fn probe_monitor_points(
+    d: &DisplayInfo,
+    cfg: &Config,
+    get_quns: &mut dyn FnMut() -> Option<i32>,
+) -> AutoPauseReason {
+    let (left, top, right, bottom) = d.monitor_rect;
+    let w = right - left;
+    let h = bottom - top;
+    if w <= 0 || h <= 0 {
+        return AutoPauseReason::None;
+    }
+
+    let points = [
+        (left + w / 2, top + h / 2),
+        (left + w / 5, top + h / 5),
+        (left + (w * 4) / 5, top + (h * 4) / 5),
+    ];
+
+    let mut checked_roots: [isize; 3] = [0; 3];
+    let mut checked_len = 0usize;
+    let mut best = AutoPauseReason::None;
+
+    for (x, y) in points {
+        // SAFETY: Pure read-only hit test at the sampled monitor coordinates.
+        let hit = unsafe { WindowFromPoint(POINT { x, y }) };
+        if hit.is_null() {
+            continue;
+        }
+        // SAFETY: `hit` is non-null.
+        let root = unsafe { GetAncestor(hit, GA_ROOT) };
+        if root.is_null() {
+            continue;
+        }
+        let root_raw = root as isize;
+        if checked_roots[..checked_len].contains(&root_raw) {
+            continue;
+        }
+        if checked_len < checked_roots.len() {
+            checked_roots[checked_len] = root_raw;
+            checked_len += 1;
+        }
+        // SAFETY: Read-only visibility and minimized checks on valid root HWND.
+        if unsafe { IsWindowVisible(root) } == 0 || unsafe { IsIconic(root) } != 0 {
+            continue;
+        }
+        let class_name = foreground_window_class(root);
+        if is_shell_window_class(&class_name) {
+            continue;
+        }
+        // SAFETY: Confirm the root window actually belongs to this display.
+        if (unsafe { MonitorFromWindow(root, MONITOR_DEFAULTTONEAREST) } as isize) != d.hmonitor_raw
+        {
+            continue;
+        }
+        let path = foreground_process_path_for(root);
+        let is_fs = (cfg.pause.pause_on_fullscreen || cfg.pause.pause_on_game_paths)
+            && is_window_borderless_fullscreen(root);
+        let quns_state = if is_fs && cfg.pause.pause_on_fullscreen {
+            get_quns()
+        } else {
+            None
+        };
+        let reason = resolve_unfocused_monitor_pause(path.as_deref(), is_fs, quns_state, cfg);
+        if pause_priority(&reason) > pause_priority(&best) {
+            best = reason;
+        }
+    }
+
+    best
+}
+
 fn detect_display_raw_pauses(
     displays: &[DisplayInfo],
     cfg: &Config,
@@ -681,7 +841,12 @@ fn detect_display_raw_pauses(
         }
 
         if let Some(d) = displays.iter().find(|d| d.hmonitor_raw == fg_hmon_raw) {
-            out.insert(d.stable_id.clone(), fg_reason);
+            let resolved = if fg_reason == AutoPauseReason::None {
+                probe_monitor_points(d, cfg, &mut get_quns)
+            } else {
+                fg_reason
+            };
+            out.insert(d.stable_id.clone(), resolved);
         }
     }
 
@@ -693,44 +858,7 @@ fn detect_display_raw_pauses(
         if d.hmonitor_raw == fg_hmon_raw {
             continue;
         }
-        let (left, top, right, bottom) = d.monitor_rect;
-        if right <= left || bottom <= top {
-            continue;
-        }
-        let cx = left + (right - left) / 2;
-        let cy = top + (bottom - top) / 2;
-        // SAFETY: Pure read-only hit test at the monitor's center point.
-        let hit = unsafe { WindowFromPoint(POINT { x: cx, y: cy }) };
-        if hit.is_null() {
-            continue;
-        }
-        // SAFETY: `hit` is non-null.
-        let root = unsafe { GetAncestor(hit, GA_ROOT) };
-        if root.is_null() {
-            continue;
-        }
-        // SAFETY: Read-only visibility and minimized checks on valid root HWND.
-        if unsafe { IsWindowVisible(root) } == 0 || unsafe { IsIconic(root) } != 0 {
-            continue;
-        }
-        let class_name = foreground_window_class(root);
-        if is_shell_window_class(&class_name) {
-            continue;
-        }
-        // SAFETY: Confirm the root window actually belongs to this display.
-        if (unsafe { MonitorFromWindow(root, MONITOR_DEFAULTTONEAREST) } as isize) != d.hmonitor_raw
-        {
-            continue;
-        }
-        let path = foreground_process_path_for(root);
-        let is_fs = (cfg.pause.pause_on_fullscreen || cfg.pause.pause_on_game_paths)
-            && is_window_borderless_fullscreen(root);
-        let quns_state = if is_fs && cfg.pause.pause_on_fullscreen {
-            get_quns()
-        } else {
-            None
-        };
-        let reason = resolve_unfocused_monitor_pause(path.as_deref(), is_fs, quns_state, cfg);
+        let reason = probe_monitor_points(d, cfg, &mut get_quns);
         out.insert(d.stable_id.clone(), reason);
     }
 
@@ -748,16 +876,20 @@ struct AppController {
     tray: TrayHandle,
     ddc_worker: DdcWorkerHandle,
     weather_worker: WeatherWorkerHandle,
-    last_eval_wall: Instant,
-    last_weather_wall: Instant,
+    last_weather_utc: Option<DateTime<Utc>>,
+    last_imgw_attempt_utc: Option<DateTime<Utc>>,
+    weather_retry_attempt: u8,
     display_pauses: HashMap<String, DisplayPauseState>,
     last_combined_pause: AutoPauseReason,
     last_theme: Option<crate::engine::Theme>,
+    force_wallpaper_apply: bool,
     last_gamma_report: GammaApplyReport,
     last_target_kelvin: u32,
     last_raw_targets: HashMap<String, u32>,
+    last_dim_scales: HashMap<String, f64>,
     gdi_extended_range: bool,
     force_gamma_apply: bool,
+    night_light_warned: bool,
     last_tooltip: String,
     last_tray_room_mode: RoomLightMode,
     verify_rounds_left: u8,
@@ -770,7 +902,7 @@ struct AppController {
 }
 
 impl AppController {
-    fn new(hwnd: HWND, cfg: Config) -> Result<Self, String> {
+    fn new(hwnd: HWND, cfg: Config, needs_async_loc_detect: bool) -> Result<Self, String> {
         let displays = enumerate_displays();
         let known_display_ids: HashSet<String> =
             displays.iter().map(|d| d.stable_id.clone()).collect();
@@ -842,16 +974,20 @@ impl AppController {
             tray,
             ddc_worker,
             weather_worker,
-            last_eval_wall: Instant::now(),
-            last_weather_wall: Instant::now(),
+            last_weather_utc: None,
+            last_imgw_attempt_utc: None,
+            weather_retry_attempt: 0,
             display_pauses: HashMap::new(),
             last_combined_pause: AutoPauseReason::None,
             last_theme: initial_os_theme,
+            force_wallpaper_apply: false,
             last_gamma_report: GammaApplyReport::default(),
             last_target_kelvin: 6500,
             last_raw_targets: HashMap::new(),
+            last_dim_scales: HashMap::new(),
             gdi_extended_range: is_extended_gamma_range_enabled(),
             force_gamma_apply: true,
+            night_light_warned: false,
             last_tooltip: String::new(),
             last_tray_room_mode: RoomLightMode::Off,
             verify_rounds_left: 0,
@@ -865,7 +1001,7 @@ impl AppController {
 
         app.register_os_listeners();
         app.start_timers();
-        app.initial_sync();
+        app.initial_sync(needs_async_loc_detect);
 
         Ok(app)
     }
@@ -972,17 +1108,38 @@ impl AppController {
         }
     }
 
-    fn initial_sync(&mut self) {
+    fn current_solar_elevation(&self) -> f64 {
+        calculate_solar_position(
+            Utc::now(),
+            self.cfg.location.latitude,
+            self.cfg.location.longitude,
+        )
+        .elevation_deg
+    }
+
+    fn initial_sync(&mut self, needs_async_loc_detect: bool) {
+        if is_windows_night_light_active() {
+            log::warn!(
+                "Windows Night Light is active; it may stack with LumaSync's color temperature filter"
+            );
+            self.night_light_warned = true;
+        }
         let decision = self.evaluate_now(true);
         let targets = self.collect_ddc_targets(&decision, true);
         self.ddc_worker.send(DdcCommand::Reconfigure {
             displays: self.displays.clone(),
             targets_pct: targets,
         });
+        if needs_async_loc_detect {
+            log::info!("Requesting non-blocking startup IP location detection");
+            self.weather_worker.request_detect_location();
+        }
         if self.cfg.weather.enabled {
+            let elev = self.current_solar_elevation();
             self.weather_worker.request_fetch(
                 self.cfg.location.latitude,
                 self.cfg.location.longitude,
+                elev,
                 false,
             );
         }
@@ -1093,7 +1250,6 @@ impl AppController {
     fn evaluate_now(&mut self, start_smooth_ramp: bool) -> crate::engine::EngineDecision {
         let utc_now = Utc::now();
         let local_time = Local::now().time();
-        self.last_eval_wall = Instant::now();
 
         let solar = calculate_solar_position(
             utc_now,
@@ -1121,11 +1277,14 @@ impl AppController {
             &self.cfg,
         );
 
-        if self.last_theme != Some(decision.theme) {
-            if let Err(err) = apply_windows_theme(decision.theme, &self.cfg.theme) {
+        if self.last_theme != Some(decision.theme) || self.force_wallpaper_apply {
+            if let Err(err) =
+                apply_windows_theme(decision.theme, &self.cfg.theme, self.force_wallpaper_apply)
+            {
                 log::warn!("Theme apply error: {err}");
             } else {
                 self.last_theme = Some(decision.theme);
+                self.force_wallpaper_apply = false;
             }
         }
 
@@ -1133,7 +1292,14 @@ impl AppController {
             self.engine.mark_kelvin_applied(decision.target_kelvin);
         }
 
+        let statuses = self.ddc_worker.snapshot_statuses();
+        let status_by_id: HashMap<&str, DdcStatus> = statuses
+            .iter()
+            .map(|(id, snap)| (id.as_str(), snap.status))
+            .collect();
+
         let mut raw_targets = HashMap::with_capacity(self.displays.len());
+        let mut dim_scales = HashMap::with_capacity(self.displays.len());
         let mut any_needs_apply = self.force_gamma_apply;
         let mut any_snapped = self.force_gamma_apply;
 
@@ -1142,8 +1308,27 @@ impl AppController {
                 continue;
             }
             let disp_pause_kind = self.active_pause_kind_for(&d.stable_id);
-            let (target_k, _, _) = decision.profile_for_pause(disp_pause_kind, &self.cfg);
+            let (target_k, ddc_active, factor) =
+                decision.profile_for_pause(disp_pause_kind, &self.cfg);
             raw_targets.insert(d.stable_id.clone(), target_k);
+
+            let is_ddc_unsupported =
+                status_by_id.get(d.stable_id.as_str()).copied() == Some(DdcStatus::Unsupported);
+            let dim_scale =
+                if self.cfg.ddc.software_dim_unsupported && is_ddc_unsupported && ddc_active {
+                    let min_s = self.cfg.ddc.software_dim_min;
+                    (min_s + factor.clamp(0.0, 1.0) * (1.0 - min_s)).clamp(0.45, 1.0)
+                } else {
+                    1.0
+                };
+            dim_scales.insert(d.stable_id.clone(), dim_scale);
+            let prev_dim = self
+                .last_dim_scales
+                .get(&d.stable_id)
+                .copied()
+                .unwrap_or(1.0);
+            let dim_changed = (prev_dim - dim_scale).abs() >= 0.015;
+
             let eff_k = self.effective_kelvin(target_k);
             let was_paused = prev_kinds.get(&d.stable_id).is_some_and(|k| k.is_paused());
 
@@ -1152,6 +1337,7 @@ impl AppController {
             let disp_needs_update = self.force_gamma_apply
                 || start_smooth_ramp
                 || pause_kind_changed
+                || dim_changed
                 || (decision.blue_light_paused && ramp.target_kelvin != eff_k)
                 || ramp.target_kelvin.abs_diff(eff_k) >= self.cfg.circadian.min_kelvin_delta
                 || (!ramp.active && ramp.current_kelvin != ramp.target_kelvin);
@@ -1182,6 +1368,7 @@ impl AppController {
             .min()
             .unwrap_or(decision.target_kelvin);
         self.last_raw_targets = raw_targets.clone();
+        self.last_dim_scales = dim_scales;
 
         if self.any_ramp_active() {
             // SAFETY: Starts smooth ramp timer only while at least one display is transitioning.
@@ -1202,6 +1389,7 @@ impl AppController {
                 self.last_gamma_report = apply_per_display_kelvin(
                     &self.displays,
                     &immediate,
+                    &self.last_dim_scales,
                     self.last_target_kelvin,
                     self.gdi_extended_range,
                 );
@@ -1215,6 +1403,7 @@ impl AppController {
                 self.last_gamma_report = apply_per_display_kelvin(
                     &self.displays,
                     &raw_targets,
+                    &self.last_dim_scales,
                     self.last_target_kelvin,
                     self.gdi_extended_range,
                 );
@@ -1222,8 +1411,13 @@ impl AppController {
         }
         self.force_gamma_apply = false;
 
-        let statuses = self.ddc_worker.snapshot_statuses();
-        let tooltip = format_tray_tooltip(&decision, &statuses, self.gdi_clamped_kelvin());
+        let partial_pause = self.partial_pause_tooltip(&decision);
+        let tooltip = format_tray_tooltip(
+            &decision,
+            &statuses,
+            self.gdi_clamped_kelvin(),
+            partial_pause,
+        );
         if tooltip != self.last_tooltip || decision.room_light_mode != self.last_tray_room_mode {
             self.tray
                 .update_tooltip_and_icon(&tooltip, decision.room_light_mode);
@@ -1234,10 +1428,44 @@ impl AppController {
         decision
     }
 
+    fn partial_pause_tooltip(
+        &self,
+        decision: &crate::engine::EngineDecision,
+    ) -> Option<(u32, usize, bool)> {
+        let mut total_sdr = 0usize;
+        let mut paused_sdr = 0usize;
+        let mut any_ddc_active = false;
+        for d in &self.displays {
+            if d.is_hdr {
+                continue;
+            }
+            total_sdr += 1;
+            let kind = self.active_pause_kind_for(&d.stable_id);
+            if kind.is_paused() {
+                paused_sdr += 1;
+            }
+            let (_, ddc_active, _) = decision.profile_for_pause(kind, &self.cfg);
+            if ddc_active {
+                any_ddc_active = true;
+            }
+        }
+        if paused_sdr > 0 && paused_sdr < total_sdr {
+            Some((decision.base_kelvin, paused_sdr, any_ddc_active))
+        } else {
+            None
+        }
+    }
+
     fn gdi_clamped_kelvin(&self) -> Option<u32> {
-        (self.last_gamma_report.gdi_clamped
-            && self.last_gamma_report.applied_kelvin > self.last_target_kelvin)
-            .then_some(self.last_gamma_report.applied_kelvin)
+        if !self.gdi_extended_range && self.last_target_kelvin < GDI_SAFE_MIN_KELVIN {
+            Some(GDI_SAFE_MIN_KELVIN)
+        } else if self.last_gamma_report.gdi_clamped
+            && self.last_gamma_report.applied_kelvin > self.last_target_kelvin
+        {
+            Some(self.last_gamma_report.applied_kelvin)
+        } else {
+            None
+        }
     }
 
     fn apply_room_light_change(&mut self, mode: RoomLightMode, update_default_preset: bool) {
@@ -1390,6 +1618,7 @@ impl AppController {
         self.display_pauses.retain(|id, _| new_ids.contains(id));
         self.ramps.retain(|id, _| new_ids.contains(id));
         self.last_raw_targets.retain(|id, _| new_ids.contains(id));
+        self.last_dim_scales.retain(|id, _| new_ids.contains(id));
         self.displays = new_displays;
         self.known_display_ids = new_ids;
 
@@ -1407,14 +1636,17 @@ impl AppController {
             targets_pct: targets,
         });
 
-        // If waking from > 30 min sleep, refresh weather forecast too.
+        // If waking from > 30 min sleep (wall-clock UTC survives S3/hibernation), refresh weather.
         if self.cfg.weather.enabled
-            && self.last_weather_wall.elapsed() >= Duration::from_secs(30 * 60)
+            && self
+                .last_weather_utc
+                .is_none_or(|t| (Utc::now() - t) >= ChronoDuration::minutes(30))
         {
-            self.last_weather_wall = Instant::now();
+            let elev = self.current_solar_elevation();
             self.weather_worker.request_fetch(
                 self.cfg.location.latitude,
                 self.cfg.location.longitude,
+                elev,
                 false,
             );
         }
@@ -1537,6 +1769,7 @@ impl AppController {
         self.last_gamma_report = apply_per_display_kelvin(
             &self.displays,
             &targets,
+            &self.last_dim_scales,
             self.last_target_kelvin,
             self.gdi_extended_range,
         );
@@ -1625,6 +1858,11 @@ impl AppController {
                     log::info!(
                         "Launched UAC prompt to set GdiICMGammaRange=256; sign out and back in for full <3300K range"
                     );
+                    show_info_message(
+                        self.hwnd,
+                        "LumaSync — Full Warm Range",
+                        "GdiICMGammaRange=256 has been requested.\nPlease sign out and back in (or reboot) for Windows to unlock temperatures below 3300K.",
+                    );
                 } else {
                     log::warn!("GdiICMGammaRange UAC elevation was canceled or failed");
                 }
@@ -1642,6 +1880,21 @@ impl AppController {
                 self.engine.set_ddc_mode(DdcMode::Disabled);
                 let _ = self.evaluate_now(false);
             }
+            CMD_DDC_SOFTWARE_DIM => {
+                self.cfg.ddc.software_dim_unsupported = !self.cfg.ddc.software_dim_unsupported;
+                if let Err(err) = save_config_at(&default_config_path(), &self.cfg) {
+                    log::warn!("Failed saving ddc.software_dim_unsupported: {err}");
+                }
+                self.force_gamma_apply = true;
+                let _ = self.evaluate_now(true);
+                log::info!(
+                    "Software dimming for non-DDC monitors -> {}",
+                    self.cfg.ddc.software_dim_unsupported
+                );
+            }
+            CMD_OPEN_NIGHT_LIGHT => {
+                open_windows_night_light_settings();
+            }
             CMD_DDC_CALIBRATE_CURRENT => {
                 log::info!("Reading current monitor brightness to calibrate Day Max (100%)");
                 self.ddc_worker
@@ -1654,10 +1907,13 @@ impl AppController {
             }
             CMD_REFRESH_ALL => {
                 if self.cfg.weather.enabled {
-                    self.last_weather_wall = Instant::now();
+                    let elev = self.current_solar_elevation();
+                    self.last_imgw_attempt_utc = None;
+                    self.weather_retry_attempt = 0;
                     self.weather_worker.request_fetch(
                         self.cfg.location.latitude,
                         self.cfg.location.longitude,
+                        elev,
                         true,
                     );
                 }
@@ -1678,6 +1934,12 @@ impl AppController {
                 if let Some(msg) = err {
                     log::warn!("Config reload error: {msg}");
                 } else {
+                    let coords_changed = (new_cfg.location.latitude - self.cfg.location.latitude)
+                        .abs()
+                        > 0.01
+                        || (new_cfg.location.longitude - self.cfg.location.longitude).abs() > 0.01;
+                    let weather_newly_enabled =
+                        !self.cfg.weather.enabled && new_cfg.weather.enabled;
                     set_log_level(parse_log_level(&new_cfg.general.log_level));
                     self.engine.last_active_room_preset = new_cfg.room_light.default_preset;
                     self.engine
@@ -1685,11 +1947,26 @@ impl AppController {
                     self.cfg = new_cfg;
                     self.gdi_extended_range = is_extended_gamma_range_enabled();
                     self.force_gamma_apply = true;
+                    self.force_wallpaper_apply = true;
                     self.last_theme = None;
                     self.weather_worker.update_config(&self.cfg);
                     self.register_room_hotkey();
                     self.start_timers();
                     self.engine.clear_ddc_deadband_cache();
+                    if coords_changed || weather_newly_enabled {
+                        self.last_weather_utc = None;
+                        self.last_imgw_attempt_utc = None;
+                        self.weather_retry_attempt = 0;
+                        if self.cfg.weather.enabled {
+                            let elev = self.current_solar_elevation();
+                            self.weather_worker.request_fetch(
+                                self.cfg.location.latitude,
+                                self.cfg.location.longitude,
+                                elev,
+                                true,
+                            );
+                        }
+                    }
                     let decision = self.evaluate_now(true);
                     let targets = self.collect_ddc_targets(&decision, true);
                     if !targets.is_empty() {
@@ -1727,6 +2004,7 @@ impl AppController {
         unsafe {
             KillTimer(self.hwnd, TIMER_EVAL_ID);
             KillTimer(self.hwnd, TIMER_WEATHER_ID);
+            KillTimer(self.hwnd, TIMER_WEATHER_RETRY_ID);
             KillTimer(self.hwnd, TIMER_TOPOLOGY_DEBOUNCE_ID);
             KillTimer(self.hwnd, TIMER_GAMMA_RAMP_ID);
             KillTimer(self.hwnd, TIMER_FG_DEBOUNCE_ID);
@@ -1813,6 +2091,30 @@ unsafe extern "system" fn wnd_proc(
                     if !app.any_ramp_active() {
                         super::gamma::reapply_if_drifted(&app.displays);
                     }
+                    if app.cfg.weather.enabled {
+                        let now_utc = Utc::now();
+                        let elev = app.current_solar_elevation();
+                        if elev > -6.0
+                            && app.weather_retry_attempt == 0
+                            && app
+                                .last_imgw_attempt_utc
+                                .is_none_or(|t| (now_utc - t) >= ChronoDuration::minutes(15))
+                            && app.weather_worker.needs_imgw_refresh(
+                                app.cfg.location.latitude,
+                                app.cfg.location.longitude,
+                                now_utc,
+                                &app.cfg,
+                            )
+                        {
+                            app.last_imgw_attempt_utc = Some(now_utc);
+                            app.weather_worker.request_fetch(
+                                app.cfg.location.latitude,
+                                app.cfg.location.longitude,
+                                elev,
+                                false,
+                            );
+                        }
+                    }
                 }
                 TIMER_FG_DEBOUNCE_ID => app.handle_foreground_settled(),
                 TIMER_UNPAUSE_COOLDOWN_ID => {
@@ -1825,10 +2127,28 @@ unsafe extern "system" fn wnd_proc(
                 TIMER_GAMMA_VERIFY_ID => app.handle_gamma_verify_tick(),
                 TIMER_WEATHER_ID => {
                     if app.cfg.weather.enabled {
-                        app.last_weather_wall = Instant::now();
+                        app.weather_retry_attempt = 0;
+                        app.last_imgw_attempt_utc = None;
+                        let elev = app.current_solar_elevation();
                         app.weather_worker.request_fetch(
                             app.cfg.location.latitude,
                             app.cfg.location.longitude,
+                            elev,
+                            false,
+                        );
+                    }
+                }
+                TIMER_WEATHER_RETRY_ID => {
+                    // SAFETY: one-shot backoff retry timer cleanup.
+                    unsafe {
+                        KillTimer(hwnd, TIMER_WEATHER_RETRY_ID);
+                    }
+                    if app.cfg.weather.enabled {
+                        let elev = app.current_solar_elevation();
+                        app.weather_worker.request_fetch(
+                            app.cfg.location.latitude,
+                            app.cfg.location.longitude,
+                            elev,
                             false,
                         );
                     }
@@ -1885,7 +2205,29 @@ unsafe extern "system" fn wnd_proc(
             0
         }
         WM_APP_WEATHER_READY => {
-            app.last_weather_wall = Instant::now();
+            if app.weather_worker.last_fetch_succeeded() {
+                app.last_weather_utc = Some(Utc::now());
+                app.last_imgw_attempt_utc = None;
+                app.weather_retry_attempt = 0;
+                // SAFETY: cancel pending backoff timer once fetch succeeds.
+                unsafe {
+                    KillTimer(hwnd, TIMER_WEATHER_RETRY_ID);
+                }
+            } else {
+                let idx = app.weather_retry_attempt as usize;
+                if let Some(&delay_ms) = WEATHER_RETRY_BACKOFF_MS.get(idx) {
+                    app.weather_retry_attempt = app.weather_retry_attempt.saturating_add(1);
+                    log::info!(
+                        "Weather fetch failed; scheduling retry #{} in {}s",
+                        app.weather_retry_attempt,
+                        delay_ms / 1000
+                    );
+                    // SAFETY: arm one-shot retry timer on live HWND.
+                    unsafe {
+                        SetTimer(hwnd, TIMER_WEATHER_RETRY_ID, delay_ms, None);
+                    }
+                }
+            }
             app.dispatch_ddc_updates(false);
             0
         }
@@ -1906,11 +2248,15 @@ unsafe extern "system" fn wnd_proc(
                     log::warn!("Failed saving detected location to config.toml: {err}");
                 }
                 log::info!("Updated location to {}", app.location_label());
+                app.last_weather_utc = None;
+                app.last_imgw_attempt_utc = None;
+                app.weather_retry_attempt = 0;
                 if app.cfg.weather.enabled {
-                    app.last_weather_wall = Instant::now();
+                    let elev = app.current_solar_elevation();
                     app.weather_worker.request_fetch(
                         app.cfg.location.latitude,
                         app.cfg.location.longitude,
+                        elev,
                         true,
                     );
                 }
@@ -1976,6 +2322,99 @@ unsafe extern "system" fn wnd_proc(
             if ev == WM_RBUTTONUP || ev == WM_LBUTTONUP {
                 let decision = app.evaluate_now(false);
                 let statuses = app.ddc_worker.snapshot_statuses();
+                let status_by_id: HashMap<&str, DdcStatus> = statuses
+                    .iter()
+                    .map(|(id, snap)| (id.as_str(), snap.status))
+                    .collect();
+                let monitor_lines: Vec<MonitorTrayLine> = app
+                    .displays
+                    .iter()
+                    .map(|d| {
+                        let status = status_by_id
+                            .get(d.stable_id.as_str())
+                            .copied()
+                            .unwrap_or(DdcStatus::Probing);
+                        if d.is_hdr {
+                            let ddc_label = if status == DdcStatus::Probing {
+                                "HDR (DDC skipped)".to_string()
+                            } else {
+                                status.short_label()
+                            };
+                            return MonitorTrayLine {
+                                friendly_name: d.friendly_name.clone(),
+                                kelvin_label: "Bypassed (HDR)".to_string(),
+                                ddc_label,
+                            };
+                        }
+                        let raw_k = app
+                            .last_raw_targets
+                            .get(&d.stable_id)
+                            .copied()
+                            .unwrap_or(decision.target_kelvin);
+                        let mut kelvin_label =
+                            if !app.gdi_extended_range && raw_k < GDI_SAFE_MIN_KELVIN {
+                                format!("{raw_k}K (cap {GDI_SAFE_MIN_KELVIN}K)")
+                            } else {
+                                format!("{raw_k}K")
+                            };
+                        if let Some(pause_state) = app.display_pauses.get(&d.stable_id) {
+                            match pause_state.active_reason {
+                                AutoPauseReason::ExcludedProcess(_) => {
+                                    kelvin_label.push_str(" [Excluded]")
+                                }
+                                AutoPauseReason::GamePath(_) => kelvin_label.push_str(" [Game]"),
+                                AutoPauseReason::D3dFullscreen(_)
+                                | AutoPauseReason::BorderlessFullscreen(_) => {
+                                    kelvin_label.push_str(" [Fullscreen]")
+                                }
+                                AutoPauseReason::None => {}
+                            }
+                        }
+                        let ddc_label = if app.cfg.ddc.software_dim_unsupported
+                            && status == DdcStatus::Unsupported
+                        {
+                            let requested_dim = app
+                                .last_dim_scales
+                                .get(&d.stable_id)
+                                .copied()
+                                .unwrap_or(1.0);
+                            let eff_k = app.effective_kelvin(raw_k);
+                            let eff_dim = compute_software_dim_scale(
+                                requested_dim,
+                                kelvin_to_rgb(eff_k),
+                                app.gdi_extended_range,
+                            );
+                            format!("Soft Dim {}%", (eff_dim * 100.0).round() as u32)
+                        } else {
+                            status.short_label()
+                        };
+                        MonitorTrayLine {
+                            friendly_name: d.friendly_name.clone(),
+                            kelvin_label,
+                            ddc_label,
+                        }
+                    })
+                    .collect();
+
+                let windows_night_light_active = is_windows_night_light_active();
+                if windows_night_light_active && !app.night_light_warned {
+                    log::warn!(
+                        "Windows Night Light is active; it may stack with LumaSync's color temperature filter"
+                    );
+                    app.night_light_warned = true;
+                } else if !windows_night_light_active {
+                    app.night_light_warned = false;
+                }
+
+                let weather_status_label = app
+                    .weather_worker
+                    .source_status(
+                        app.cfg.location.latitude,
+                        app.cfg.location.longitude,
+                        Utc::now(),
+                        &app.cfg,
+                    )
+                    .label();
                 let theme_mode = app.engine.theme_override.unwrap_or(app.cfg.theme.mode);
                 let loc_label = app.location_label();
                 let pause_label = app.last_combined_pause.label();
@@ -1996,6 +2435,7 @@ unsafe extern "system" fn wnd_proc(
                 let menu_state = TrayMenuState {
                     decision: &decision,
                     location_label: &loc_label,
+                    weather_status_label,
                     pause_reason: pause_label.as_deref(),
                     theme_mode,
                     room_mode: app.engine.room_light_mode,
@@ -2006,7 +2446,9 @@ unsafe extern "system" fn wnd_proc(
                     room_hotkey_label: hotkey_label,
                     blue_mode: app.engine.blue_light_mode,
                     ddc_mode: app.engine.ddc_mode,
-                    ddc_statuses: &statuses,
+                    software_dim_unsupported: app.cfg.ddc.software_dim_unsupported,
+                    windows_night_light_active,
+                    monitor_lines: &monitor_lines,
                     autostart_enabled: autostart::is_enabled(),
                     gdi_clamped_kelvin: app.gdi_clamped_kelvin(),
                     gdi_extended_range: is_extended_gamma_range_enabled(),
@@ -2045,8 +2487,14 @@ unsafe extern "system" fn wnd_proc(
                 log::info!("TaskbarCreated received; re-registering System Tray icon");
                 let decision = app.evaluate_now(false);
                 let statuses = app.ddc_worker.snapshot_statuses();
+                let partial_pause = app.partial_pause_tooltip(&decision);
                 app.tray.readd_after_explorer_restart(
-                    &format_tray_tooltip(&decision, &statuses, app.gdi_clamped_kelvin()),
+                    &format_tray_tooltip(
+                        &decision,
+                        &statuses,
+                        app.gdi_clamped_kelvin(),
+                        partial_pause,
+                    ),
                     decision.room_light_mode,
                 );
                 app.last_tray_room_mode = decision.room_light_mode;
@@ -2073,7 +2521,13 @@ impl Drop for WindowGuard {
 }
 
 /// Runs the blocking, zero-CPU-idle Win32 message loop until exit.
-pub fn run_message_loop(cfg: Config) -> Result<(), String> {
+pub fn run_message_loop(cfg: Config, needs_async_loc_detect: bool) -> Result<(), String> {
+    // SAFETY: Called before creating any window or querying display/monitor metrics so
+    // mixed-DPI setups (e.g. 4K + 1080p) report exact physical pixel rects and crisp tray icons.
+    unsafe {
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+
     let class_name = to_wide_null("LumaSyncEventWindowClass");
     let title = to_wide_null("LumaSync");
     // SAFETY: Null pointer returns handle of the current executable module.
@@ -2130,7 +2584,7 @@ pub fn run_message_loop(cfg: Config) -> Result<(), String> {
         Ordering::Relaxed,
     );
 
-    let mut controller = Box::new(AppController::new(hwnd, cfg)?);
+    let mut controller = Box::new(AppController::new(hwnd, cfg, needs_async_loc_detect)?);
     let raw_ptr = (&mut *controller as *mut AppController) as isize;
     // SAFETY: Associates `controller` with `hwnd` for the duration of the message loop.
     unsafe {

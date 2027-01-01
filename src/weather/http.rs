@@ -37,9 +37,6 @@ pub trait HttpClient: Send + Sync {
     fn get(&self, url: &str, timeout_ms: u32) -> Result<String, HttpError>;
 }
 
-#[cfg(windows)]
-pub type PlatformHttpClient = WinHttpClient;
-
 #[cfg(unix)]
 pub type PlatformHttpClient = UnixHttpClient;
 

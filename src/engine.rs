@@ -367,7 +367,7 @@ impl DecisionEngine {
             scheduled_kelvin,
             input.solar_elevation_deg,
             input.local_time,
-            is_overcast_dark,
+            input.estimated_lux,
             self.room_light_mode,
             cfg,
         );
@@ -648,14 +648,26 @@ pub fn compute_circadian_kelvin(
     };
 
     let golden_top = c.golden_hour_elevation_deg.max(2.0);
+    let horizon_k = lerp_u32(c.twilight_kelvin, c.day_kelvin, 0.5).clamp(
+        c.twilight_kelvin,
+        c.overcast_day_kelvin.max(c.twilight_kelvin),
+    );
     let solar_k = if solar_elevation_deg >= golden_top {
         day_base
     } else if solar_elevation_deg <= -6.0 {
         c.twilight_kelvin
+    } else if solar_elevation_deg > 0.0 {
+        lerp_u32(
+            horizon_k,
+            day_base,
+            smooth_cosine(solar_elevation_deg / golden_top),
+        )
     } else {
-        let span = (golden_top - (-6.0)).max(1.0);
-        let u = smooth_cosine((solar_elevation_deg - (-6.0)) / span);
-        lerp_u32(c.twilight_kelvin, day_base, u)
+        lerp_u32(
+            c.twilight_kelvin,
+            horizon_k,
+            smooth_cosine((solar_elevation_deg + 6.0) / 6.0),
+        )
     };
 
     let m = sleep_cycle_metrics(local_time, cfg);
@@ -697,12 +709,12 @@ pub fn compute_circadian_kelvin(
 }
 
 /// Harmonizes color temperature with an active evening/night room ceiling light (`Light Room Mode`).
-/// Preserves bright sunny daylight priority while preventing overly dim/orange screens under a lit chandelier.
+/// Smoothly blends across lux and solar elevation to avoid any cliff jump at sunset on overcast days.
 pub fn apply_room_light_kelvin(
     scheduled_kelvin: u32,
     solar_elevation_deg: f64,
     local_time: NaiveTime,
-    is_overcast_dark: bool,
+    estimated_lux: f64,
     room_mode: RoomLightMode,
     cfg: &Config,
 ) -> u32 {
@@ -722,15 +734,21 @@ pub fn apply_room_light_kelvin(
 
     let p = compute_dlmo_progress(local_time, cfg);
     let room_k = lerp_u32(evening_k, night_k, p);
+    let overcast_target = lerp_u32(overcast_k, room_k, p);
+    let golden_top = cfg.circadian.golden_hour_elevation_deg.max(2.0);
 
-    if is_overcast_dark && solar_elevation_deg > 0.0 {
-        let day_weight =
-            smooth_cosine(solar_elevation_deg / cfg.circadian.golden_hour_elevation_deg.max(1.0));
-        let overcast_target = lerp_u32(overcast_k, room_k, p);
-        lerp_u32(room_k, overcast_target, day_weight)
-    } else {
-        scheduled_kelvin.max(room_k)
-    }
+    let lux_span = (cfg.weather.light_threshold_lux - cfg.weather.dark_threshold_lux).max(1.0);
+    let lux_u = smooth_cosine(
+        ((estimated_lux - cfg.weather.dark_threshold_lux) / lux_span).clamp(0.0, 1.0),
+    );
+    let elev_day_u = smooth_cosine((solar_elevation_deg / golden_top).clamp(0.0, 1.0));
+    let sunny_weight = lux_u * elev_day_u;
+
+    let twilight_w =
+        smooth_cosine(((solar_elevation_deg + 6.0) / (golden_top + 6.0)).clamp(0.0, 1.0));
+    let overcast_curve = lerp_u32(room_k, overcast_target, twilight_w);
+    let sunny_curve = scheduled_kelvin.max(room_k);
+    lerp_u32(overcast_curve, sunny_curve, sunny_weight)
 }
 
 /// Raises the minimum normalized DDC brightness factor (`0.0..=1.0`) when a room ceiling light is on,
@@ -1598,5 +1616,61 @@ mod tests {
             engine.target_for_monitor("GSM7707", "LG HDR 4K", 47, 0.42, &cfg, false),
             None
         );
+    }
+
+    #[test]
+    fn overcast_sunset_has_zero_upward_kelvin_jump_across_room_modes() {
+        let cfg = Config::default();
+
+        for mode in [
+            RoomLightMode::Off,
+            RoomLightMode::Warm,
+            RoomLightMode::Neutral,
+        ] {
+            let mut engine = DecisionEngine::new();
+            engine.seed_initial_theme(Theme::Dark);
+            engine.set_room_light_mode(mode);
+            let mut prev_k: Option<u32> = None;
+
+            for mins in (10 * 60)..(24 * 60) {
+                let hh = (mins / 60) as u32;
+                let mm = (mins % 60) as u32;
+                let local_dt = NaiveTime::from_hms_opt(hh, mm, 0).unwrap();
+                let utc_dt =
+                    Utc.with_ymd_and_hms(2026, 12, 21, hh, mm, 0).unwrap() - Duration::hours(1);
+                let elev =
+                    crate::solar::calculate_solar_position(utc_dt, 52.2297, 21.0122).elevation_deg;
+                let lux = if elev <= -6.0 {
+                    0.0
+                } else {
+                    1_800.0 * ((elev + 6.0) / 20.0).clamp(0.0, 1.0)
+                };
+                let d = engine.evaluate(
+                    &EvalInput {
+                        utc_now: utc_dt,
+                        local_time: local_dt,
+                        solar_elevation_deg: elev,
+                        estimated_lux: lux,
+                        auto_pause: AutoPauseKind::None,
+                    },
+                    &cfg,
+                );
+                if mins >= 12 * 60
+                    && let Some(pk) = prev_k
+                {
+                    assert!(
+                        d.target_kelvin <= pk + 5,
+                        "upward Kelvin spike for {mode:?} at {hh:02}:{mm:02} (elev {elev:.2}): {pk}K -> {}K",
+                        d.target_kelvin
+                    );
+                    assert!(
+                        pk.abs_diff(d.target_kelvin) <= 120,
+                        "cliff jump for {mode:?} at {hh:02}:{mm:02} (elev {elev:.2}): {pk}K -> {}K",
+                        d.target_kelvin
+                    );
+                }
+                prev_k = Some(d.target_kelvin);
+            }
+        }
     }
 }

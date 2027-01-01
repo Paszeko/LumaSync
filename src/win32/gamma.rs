@@ -8,7 +8,8 @@ use std::sync::{Mutex, OnceLock};
 use windows_sys::Win32::Foundation::ERROR_SUCCESS;
 use windows_sys::Win32::Graphics::Gdi::{CreateDCW, DeleteDC, HDC};
 use windows_sys::Win32::System::Registry::{
-    HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_DWORD, RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
+    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, REG_BINARY, REG_DWORD, RegCloseKey,
+    RegOpenKeyExW, RegQueryValueExW,
 };
 use windows_sys::Win32::UI::ColorSystem::{GetDeviceGammaRamp, SetDeviceGammaRamp};
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
@@ -19,6 +20,7 @@ use crate::color::gdi_safe_kelvin_rgb;
 pub use crate::color::kelvin_to_rgb;
 
 const ICM_KEY: &str = "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ICM";
+const NIGHT_LIGHT_STATE_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\CloudStore\\Store\\DefaultAccount\\Current\\default$windows.data.bluelightreduction.bluelightreductionstate\\windows.data.bluelightreduction.bluelightreductionstate";
 
 /// Outcome summary of applying a Kelvin target across SDR displays.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -210,6 +212,89 @@ pub fn launch_unlock_gdi_gamma_uac() -> bool {
     (res as isize) > 32
 }
 
+/// Best-effort parser for Windows 10/11 `bluelightreductionstate` CloudStore `Data` blob.
+/// Locates the last `[0x43, 0x42, 0x01, 0x00]` header marker and checks for the active `[0x10, 0x00]` tag.
+pub fn parse_windows_night_light_active(data: &[u8]) -> bool {
+    const MARKER: [u8; 4] = [0x43, 0x42, 0x01, 0x00];
+    let Some(pos) = data.windows(MARKER.len()).rposition(|w| w == MARKER) else {
+        return false;
+    };
+    data.get(pos + MARKER.len()..)
+        .is_some_and(|rest| rest.starts_with(&[0x10, 0x00]))
+}
+
+/// Checks read-only whether Windows built-in Night Light appears to be active (potential double-warm conflict).
+pub fn is_windows_night_light_active() -> bool {
+    let key_w = to_wide_null(NIGHT_LIGHT_STATE_KEY);
+    let mut hkey: HKEY = std::ptr::null_mut();
+    // SAFETY: Null-terminated HKCU registry path opened strictly read-only.
+    let status =
+        unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, key_w.as_ptr(), 0, KEY_READ, &mut hkey) };
+    if status != ERROR_SUCCESS || hkey.is_null() {
+        return false;
+    }
+    let guard = RegGuard(hkey);
+
+    let val_w = to_wide_null("Data");
+    let mut buf = [0u8; 256];
+    let mut size: u32 = buf.len() as u32;
+    let mut reg_type: u32 = 0;
+    // SAFETY: `buf` matches `size` for reading a `REG_BINARY` payload.
+    let q = unsafe {
+        RegQueryValueExW(
+            guard.0,
+            val_w.as_ptr(),
+            std::ptr::null_mut(),
+            &mut reg_type,
+            buf.as_mut_ptr(),
+            &mut size,
+        )
+    };
+    if q != ERROR_SUCCESS || reg_type != REG_BINARY || size == 0 {
+        return false;
+    }
+    parse_windows_night_light_active(&buf[..(size as usize).min(buf.len())])
+}
+
+/// Opens the Windows Night Light settings page (`ms-settings:nightlight`).
+pub fn open_windows_night_light_settings() {
+    let verb = to_wide_null("open");
+    let target = to_wide_null("ms-settings:nightlight");
+    // SAFETY: Null-terminated verb and Settings URI.
+    unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            target.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            1, // SW_SHOWNORMAL
+        );
+    }
+}
+
+/// Computes a safe LUT software dimming scalar (`0.45..=1.0`).
+/// When `!gdi_extended_range`, keeps every RGB channel above stock Windows GDI's `0.515` floor
+/// so `SetDeviceGammaRamp` never rejects the ramp.
+pub fn compute_software_dim_scale(
+    dim_scale: f64,
+    rgb: (f64, f64, f64),
+    gdi_extended_range: bool,
+) -> f64 {
+    let clamped = if dim_scale.is_finite() {
+        dim_scale.clamp(0.45, 1.0)
+    } else {
+        1.0
+    };
+    if gdi_extended_range {
+        clamped
+    } else {
+        let min_ch = rgb.0.min(rgb.1).min(rgb.2).max(0.01);
+        let min_allowed = (0.515 / min_ch).clamp(0.515, 1.0);
+        clamped.max(min_allowed)
+    }
+}
+
 struct DcGuard(HDC);
 
 impl Drop for DcGuard {
@@ -301,6 +386,7 @@ pub fn capture_original_if_new(display: &DisplayInfo) {
 pub fn apply_per_display_kelvin(
     displays: &[DisplayInfo],
     targets_by_id: &HashMap<String, u32>,
+    dim_scales_by_id: &HashMap<String, f64>,
     default_kelvin: u32,
     gdi_extended_range: bool,
 ) -> GammaApplyReport {
@@ -339,14 +425,21 @@ pub fn apply_per_display_kelvin(
             .get(&d.stable_id)
             .copied()
             .unwrap_or(default_kelvin);
+        let dim_scale = dim_scales_by_id.get(&d.stable_id).copied().unwrap_or(1.0);
 
-        let (initial_k, initial_mult, pre_clamped) =
+        let (initial_k, initial_rgb, pre_clamped) =
             if !gdi_extended_range && kelvin < crate::color::GDI_SAFE_MIN_KELVIN {
                 let (safe_k, safe_mult) = gdi_safe_kelvin_rgb(kelvin);
                 (safe_k, safe_mult, true)
             } else {
                 (kelvin, kelvin_to_rgb(kelvin), false)
             };
+        let eff_dim = compute_software_dim_scale(dim_scale, initial_rgb, gdi_extended_range);
+        let initial_mult = (
+            initial_rgb.0 * eff_dim,
+            initial_rgb.1 * eff_dim,
+            initial_rgb.2 * eff_dim,
+        );
 
         let target = multiply_ramp(&base, initial_mult);
         // SAFETY: `dc.0` is a valid display DC and `target` is `#[repr(C)]` `WORD[3][256]`.
@@ -357,20 +450,18 @@ pub fn apply_per_display_kelvin(
         let mut safe_k = initial_k;
 
         if ok == 0 {
-            // Stock Windows GDI rejects ramps with channel multipliers < 0.50 unless
-            // `GdiICMGammaRange=256` is configured and active; fall back strictly along the Planckian locus.
+            // If dimming or stock GDI range caused rejection, retry undimmed strictly along the
+            // Planckian locus so Kelvin protection always succeeds.
             let (planck_k, safe_mult) = gdi_safe_kelvin_rgb(kelvin);
             safe_k = planck_k;
-            if planck_k != initial_k {
-                let safe_target = multiply_ramp(&base, safe_mult);
-                // SAFETY: Valid DC and `GammaRamp` layout.
-                ok = unsafe {
-                    SetDeviceGammaRamp(dc.0, (&safe_target as *const GammaRamp).cast::<c_void>())
-                };
-                applied = safe_target;
-                if ok != 0 {
-                    used_fallback = true;
-                }
+            let safe_target = multiply_ramp(&base, safe_mult);
+            // SAFETY: Valid DC and `GammaRamp` layout.
+            ok = unsafe {
+                SetDeviceGammaRamp(dc.0, (&safe_target as *const GammaRamp).cast::<c_void>())
+            };
+            applied = safe_target;
+            if ok != 0 && planck_k != kelvin {
+                used_fallback = true;
             }
             if ok == 0 {
                 let linear_safe = multiply_ramp(&GammaRamp::default(), safe_mult);
@@ -600,5 +691,42 @@ mod tests {
         assert!(g > b + 0.15, "magenta shift detected: g={g}, b={b}");
         assert!(b >= 0.51);
         assert_eq!(gdi_safe_kelvin_rgb(4800).0, 4800);
+    }
+
+    #[test]
+    fn parse_windows_night_light_active_handles_win10_and_win11_blobs() {
+        let on_blob = [
+            0x43, 0x42, 0x01, 0x00, 0x10, 0x00, 0xD0, 0x0A, 0x02, 0xC6, 0x14,
+        ];
+        let off_blob = [0x43, 0x42, 0x01, 0x00, 0xD0, 0x0A, 0x02, 0xC6, 0x14];
+        let nested_on = [
+            0x02, 0x00, 0x43, 0x42, 0x01, 0x00, 0x00, 0x43, 0x42, 0x01, 0x00, 0x10, 0x00, 0xD0,
+        ];
+        let nested_off = [
+            0x02, 0x00, 0x43, 0x42, 0x01, 0x00, 0x10, 0x00, 0x43, 0x42, 0x01, 0x00, 0xD0, 0x0A,
+        ];
+        assert!(parse_windows_night_light_active(&on_blob));
+        assert!(!parse_windows_night_light_active(&off_blob));
+        assert!(parse_windows_night_light_active(&nested_on));
+        assert!(!parse_windows_night_light_active(&nested_off));
+        assert!(!parse_windows_night_light_active(&[]));
+        assert!(!parse_windows_night_light_active(&[0x43, 0x42, 0x01, 0x00]));
+    }
+
+    #[test]
+    fn gdi_safe_software_dim_respects_channel_floor() {
+        let rgb_3300 = kelvin_to_rgb(3300);
+        // Stock GDI refuses channels < ~0.51; software dim must stay >= 0.515 on blue.
+        let safe_scale = compute_software_dim_scale(0.60, rgb_3300, false);
+        assert!(
+            rgb_3300.2 * safe_scale >= 0.514,
+            "blue channel {} below GDI floor",
+            rgb_3300.2 * safe_scale
+        );
+        // Unlocked GdiICMGammaRange allows full 0.60 dimming.
+        assert!((compute_software_dim_scale(0.60, rgb_3300, true) - 0.60).abs() < 1e-6);
+        // Clamps extreme values cleanly.
+        assert!((compute_software_dim_scale(0.10, (1.0, 1.0, 1.0), true) - 0.45).abs() < 1e-6);
+        assert!((compute_software_dim_scale(f64::NAN, (1.0, 1.0, 1.0), true) - 1.0).abs() < 1e-6);
     }
 }

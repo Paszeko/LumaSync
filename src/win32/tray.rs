@@ -10,8 +10,9 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, DestroyIcon, DestroyMenu, GetCursorPos,
-    HICON, HMENU, ICONINFO, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED,
-    PostMessageW, SetForegroundWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD,
+    GetSystemMetrics, HICON, HMENU, ICONINFO, MB_ICONINFORMATION, MB_OK, MF_CHECKED, MF_GRAYED,
+    MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MessageBoxW, PostMessageW, SM_CXSMICON,
+    SetForegroundWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD,
     TrackPopupMenuEx, WM_NULL,
 };
 
@@ -40,6 +41,7 @@ pub const CMD_DDC_PAUSE_1H: u32 = 1021;
 pub const CMD_DDC_DISABLED: u32 = 1022;
 pub const CMD_DDC_CALIBRATE_CURRENT: u32 = 1023;
 pub const CMD_DDC_CALIBRATE_NIGHT_MIN: u32 = 1024;
+pub const CMD_DDC_SOFTWARE_DIM: u32 = 1025;
 
 pub const CMD_ROOM_TOGGLE: u32 = 1040;
 pub const CMD_ROOM_OFF: u32 = 1041;
@@ -54,6 +56,7 @@ pub const CMD_RELOAD_CONFIG: u32 = 1032;
 pub const CMD_TOGGLE_AUTOSTART: u32 = 1033;
 pub const CMD_DETECT_LOCATION: u32 = 1034;
 pub const CMD_OPEN_LOG: u32 = 1035;
+pub const CMD_OPEN_NIGHT_LIGHT: u32 = 1036;
 pub const CMD_EXIT: u32 = 1099;
 
 /// Holds the active tray icon handles and cleans them up deterministically on `Drop`.
@@ -180,22 +183,49 @@ impl Drop for MenuGuard {
     }
 }
 
+/// Per-monitor telemetry row shown in the tray context menu.
+pub struct MonitorTrayLine {
+    pub friendly_name: String,
+    pub kelvin_label: String,
+    pub ddc_label: String,
+}
+
 /// Formats the System Tray telemetry tooltip (clamped to Win32's 127-char limit).
+/// `partial_pause` is `Some((active_kelvin, paused_sdr_count, any_ddc_active))` when
+/// per-monitor auto-pause has a mix of paused and active displays.
 pub fn format_tray_tooltip(
     decision: &EngineDecision,
     ddc_statuses: &[(String, DisplayDdcSnapshot)],
     gdi_clamped_kelvin: Option<u32>,
+    partial_pause: Option<(u32, usize, bool)>,
 ) -> String {
     let theme_str = match decision.theme {
         Theme::Light => "Light",
         Theme::Dark => "Dark",
     };
-    let kelvin_str = if decision.blue_light_paused {
-        format!("{}K (Paused)", decision.target_kelvin)
-    } else if let Some(cap_k) = gdi_clamped_kelvin {
-        format!("{}K(cap {}K)", decision.target_kelvin, cap_k)
+    let (kelvin_str, ddc_active_for_tip) = if let Some((active_k, paused_cnt, any_ddc_active)) =
+        partial_pause
+        && paused_cnt > 0
+    {
+        let k_text = if let Some(cap_k) = gdi_clamped_kelvin
+            && cap_k > active_k
+        {
+            format!("{active_k}K(cap {cap_k}K) [{paused_cnt} paused]")
+        } else {
+            format!("{active_k}K [{paused_cnt} paused]")
+        };
+        (k_text, any_ddc_active)
     } else {
-        format!("{}K", decision.target_kelvin)
+        let k_text = if decision.blue_light_paused {
+            format!("{}K (Paused)", decision.target_kelvin)
+        } else if let Some(cap_k) = gdi_clamped_kelvin
+            && cap_k > decision.target_kelvin
+        {
+            format!("{}K(cap {}K)", decision.target_kelvin, cap_k)
+        } else {
+            format!("{}K", decision.target_kelvin)
+        };
+        (k_text, decision.ddc_active)
     };
     let room_str = match decision.room_light_mode.tooltip_tag() {
         Some(tag) => format!(" | [{tag}]"),
@@ -211,7 +241,7 @@ pub fn format_tray_tooltip(
         })
         .collect();
 
-    let ddc_str = if !decision.ddc_active {
+    let ddc_str = if !ddc_active_for_tip {
         "DDC: Paused".to_string()
     } else if total == 0 {
         "DDC: 0/0".to_string()
@@ -235,6 +265,7 @@ pub fn format_tray_tooltip(
 pub struct TrayMenuState<'a> {
     pub decision: &'a EngineDecision,
     pub location_label: &'a str,
+    pub weather_status_label: &'a str,
     pub pause_reason: Option<&'a str>,
     pub theme_mode: ThemeMode,
     pub room_mode: RoomLightMode,
@@ -245,7 +276,9 @@ pub struct TrayMenuState<'a> {
     pub room_hotkey_label: Option<&'a str>,
     pub blue_mode: BlueLightMode,
     pub ddc_mode: DdcMode,
-    pub ddc_statuses: &'a [(String, DisplayDdcSnapshot)],
+    pub software_dim_unsupported: bool,
+    pub windows_night_light_active: bool,
+    pub monitor_lines: &'a [MonitorTrayLine],
     pub autostart_enabled: bool,
     pub gdi_clamped_kelvin: Option<u32>,
     pub gdi_extended_range: bool,
@@ -288,21 +321,35 @@ pub fn show_context_menu(hwnd: HWND, st: &TrayMenuState<'_>) -> Option<u32> {
         room_header
     );
     append_grayed(root.0, &header);
-    append_grayed(root.0, &format!("Location: {}", st.location_label));
+    append_grayed(
+        root.0,
+        &format!(
+            "Location: {} • {}",
+            st.location_label, st.weather_status_label
+        ),
+    );
+    if st.windows_night_light_active {
+        append_item(
+            root.0,
+            CMD_OPEN_NIGHT_LIGHT,
+            "Warning: Windows Night Light is ON (Disable)...",
+        );
+    }
     if let Some(reason) = st.pause_reason {
         append_grayed(root.0, &format!("Auto-Paused: {reason}"));
     }
 
-    for (idx, (_, snap)) in st.ddc_statuses.iter().enumerate() {
+    for (idx, m) in st.monitor_lines.iter().enumerate() {
         let line = format!(
-            "Monitor {}: {} — {}",
+            "Monitor {}: {} — {} | {}",
             idx + 1,
-            snap.friendly_name,
-            snap.status.short_label()
+            m.friendly_name,
+            m.kelvin_label,
+            m.ddc_label
         );
         append_grayed(root.0, &line);
     }
-    if st.ddc_statuses.is_empty() {
+    if st.monitor_lines.is_empty() {
         append_grayed(root.0, "Monitors: Detecting...");
     }
 
@@ -458,6 +505,13 @@ pub fn show_context_menu(hwnd: HWND, st: &TrayMenuState<'_>) -> Option<u32> {
             CMD_DDC_CALIBRATE_NIGHT_MIN,
             "Use Current Brightness as Night Min (0%)",
         );
+        append_separator(ddc_menu_raw);
+        append_checked(
+            ddc_menu_raw,
+            CMD_DDC_SOFTWARE_DIM,
+            "Software Dimming for Non-DDC Monitors",
+            st.software_dim_unsupported,
+        );
         append_submenu(root.0, ddc_menu_raw, "DDC/CI Brightness");
     }
 
@@ -511,6 +565,21 @@ pub fn open_file_in_shell(path: &Path) {
             std::ptr::null(),
             std::ptr::null(),
             1, // SW_SHOWNORMAL
+        );
+    }
+}
+
+/// Displays a native informational message box owned by `hwnd`.
+pub fn show_info_message(hwnd: HWND, title: &str, body: &str) {
+    let title_w = to_wide_null(title);
+    let body_w = to_wide_null(body);
+    // SAFETY: Null-terminated UTF-16 caption and text pointers.
+    unsafe {
+        MessageBoxW(
+            hwnd,
+            body_w.as_ptr(),
+            title_w.as_ptr(),
+            MB_OK | MB_ICONINFORMATION,
         );
     }
 }
@@ -576,68 +645,86 @@ impl Drop for BitmapGuard {
     }
 }
 
-/// Generates an embedded 16x16 RGBA tray icon reflecting the active room lighting state:
+/// Generates an embedded anti-aliased RGBA tray icon at the native `SM_CXSMICON` size
+/// (16–64 px) reflecting the active room lighting state:
 /// - `Off`: warm sun-gold & twilight-indigo split disc
 /// - `Warm`: warm amber lamp glow with golden filament core (chandelier 2700–3000K)
 /// - `Neutral`: bright warm-ivory lamp glow with crisp rim (chandelier 3500–4500K)
 ///
 /// Zero external `.ico` file dependencies.
 fn create_tray_icon(mode: RoomLightMode) -> HICON {
-    const W: usize = 16;
-    const H: usize = 16;
-    let mut bgra = [0u8; W * H * 4];
-    let mut mask = [0xFFu8; (W / 8) * H];
+    // SAFETY: `GetSystemMetrics` has no preconditions.
+    let metric = unsafe { GetSystemMetrics(SM_CXSMICON) };
+    let size = if metric > 0 {
+        metric.clamp(16, 64) as usize
+    } else {
+        16
+    };
+    let mut bgra = vec![0u8; size * size * 4];
+    // Win32 1-bpp monochrome bitmaps require WORD-aligned (16-bit) scanlines.
+    let mask_stride = size.div_ceil(16) * 2;
+    let mut mask = vec![0xFFu8; mask_stride * size];
 
-    for y in 0..H {
-        for x in 0..W {
-            let dx = x as f64 - 7.5;
-            let dy = y as f64 - 7.5;
+    let center = (size as f64 - 1.0) * 0.5;
+    let radius = size as f64 * 0.41;
+    let core_r = radius * 0.48;
+    let mid_r = radius * 0.82;
+
+    for y in 0..size {
+        for x in 0..size {
+            let dx = x as f64 - center;
+            let dy = y as f64 - center;
             let dist = (dx * dx + dy * dy).sqrt();
-            let idx = (y * W + x) * 4;
-            if dist <= 6.4 {
-                let (b, g, r) = match mode {
-                    RoomLightMode::Off => {
-                        if dist > 6.2 {
-                            continue;
-                        }
-                        if (x + y) <= 15 {
-                            (45u8, 195u8, 255u8) // Warm amber-gold (sun)
-                        } else {
-                            (175u8, 95u8, 55u8) // Deep slate-indigo (moon)
-                        }
+            if dist > radius + 0.7 {
+                continue;
+            }
+            let edge_alpha = ((radius + 0.7 - dist) / 1.4).clamp(0.0, 1.0);
+            let alpha_u8 = (edge_alpha * 255.0).round() as u8;
+            if alpha_u8 == 0 {
+                continue;
+            }
+            let (b, g, r) = match mode {
+                RoomLightMode::Off => {
+                    if (x + y) <= (size - 1) {
+                        (45u8, 195u8, 255u8) // Warm amber-gold (sun)
+                    } else {
+                        (175u8, 95u8, 55u8) // Deep slate-indigo (moon)
                     }
-                    RoomLightMode::Warm => {
-                        if dist <= 3.0 {
-                            (140, 238, 255) // Bright warm-gold filament core
-                        } else if dist <= 5.2 {
-                            (35, 165, 255) // Warm amber glow
-                        } else {
-                            (20, 105, 200) // Crisp amber-bronze rim
-                        }
+                }
+                RoomLightMode::Warm => {
+                    if dist <= core_r {
+                        (140, 238, 255) // Bright warm-gold filament core
+                    } else if dist <= mid_r {
+                        (35, 165, 255) // Warm amber glow
+                    } else {
+                        (20, 105, 200) // Crisp amber-bronze rim
                     }
-                    RoomLightMode::Neutral => {
-                        if dist <= 3.2 {
-                            (245, 252, 255) // Crisp ivory-white core
-                        } else if dist <= 5.2 {
-                            (170, 232, 255) // Soft warm-neutral halo
-                        } else {
-                            (70, 180, 235) // Soft golden-sky rim
-                        }
+                }
+                RoomLightMode::Neutral => {
+                    if dist <= core_r * 1.05 {
+                        (245, 252, 255) // Crisp ivory-white core
+                    } else if dist <= mid_r {
+                        (170, 232, 255) // Soft warm-neutral halo
+                    } else {
+                        (70, 180, 235) // Soft golden-sky rim
                     }
-                };
-                bgra[idx] = b;
-                bgra[idx + 1] = g;
-                bgra[idx + 2] = r;
-                bgra[idx + 3] = 255;
-                let byte_idx = y * 2 + (x / 8);
+                }
+            };
+            let idx = (y * size + x) * 4;
+            bgra[idx] = (f64::from(b) * edge_alpha).round() as u8;
+            bgra[idx + 1] = (f64::from(g) * edge_alpha).round() as u8;
+            bgra[idx + 2] = (f64::from(r) * edge_alpha).round() as u8;
+            bgra[idx + 3] = alpha_u8;
+            if alpha_u8 > 20 {
+                let byte_idx = y * mask_stride + (x / 8);
                 mask[byte_idx] &= !(1u8 << (7 - (x % 8)));
             }
         }
     }
 
-    // SAFETY: Valid 32-bpp BGRA pixel buffer and 1-bpp AND mask.
-    let color_bmp = unsafe { CreateBitmap(W as i32, H as i32, 1, 32, bgra.as_ptr().cast()) };
-    let mask_bmp = unsafe { CreateBitmap(W as i32, H as i32, 1, 1, mask.as_ptr().cast()) };
+    // SAFETY: Valid 32-bpp BGRA pixel buffer and WORD-aligned 1-bpp AND mask.
+    let color_bmp = unsafe { CreateBitmap(size as i32, size as i32, 1, 32, bgra.as_ptr().cast()) };
+    let mask_bmp = unsafe { CreateBitmap(size as i32, size as i32, 1, 1, mask.as_ptr().cast()) };
     let _cg = BitmapGuard(color_bmp);
     let _mg = BitmapGuard(mask_bmp);
 
@@ -705,7 +792,7 @@ mod tests {
             ),
         ];
 
-        let tip = format_tray_tooltip(&decision, &ddc, None);
+        let tip = format_tray_tooltip(&decision, &ddc, None, None);
         assert_eq!(
             tip,
             "LumaSync: Dark (Overcast, ~2400 lx) | 5800K | DDC: 2/2 (45%)"
@@ -714,9 +801,18 @@ mod tests {
 
         decision.room_light_mode = RoomLightMode::Warm;
         decision.target_kelvin = 2700;
-        let tip_room = format_tray_tooltip(&decision, &ddc, Some(3300));
+        let tip_room = format_tray_tooltip(&decision, &ddc, Some(3300), None);
         assert!(tip_room.contains("[Warm Room]"));
         assert!(tip_room.contains("2700K(cap 3300K)"));
         assert!(tip_room.encode_utf16().count() <= 127);
+
+        // Partial per-monitor pause keeps active Kelvin & DDC telemetry visible.
+        decision.blue_light_paused = true;
+        decision.ddc_active = false;
+        let tip_partial = format_tray_tooltip(&decision, &ddc, Some(3300), Some((2700, 1, true)));
+        assert!(tip_partial.contains("2700K(cap 3300K) [1 paused]"));
+        assert!(tip_partial.contains("DDC: 2/2 (45%)"));
+        assert!(!tip_partial.contains("DDC: Paused"));
+        assert!(tip_partial.encode_utf16().count() <= 127);
     }
 }

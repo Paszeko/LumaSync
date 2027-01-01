@@ -101,69 +101,77 @@ pub fn read_current_windows_theme(cfg: &ThemeConfig) -> Option<Theme> {
 
 /// Applies Windows Apps/System Dark or Light theme if needed, broadcasts
 /// `ImmersiveColorSet`, and optionally updates desktop wallpaper.
-pub fn apply_windows_theme(theme: Theme, cfg: &ThemeConfig) -> Result<bool, String> {
-    if !cfg.affect_apps && !cfg.affect_system {
+pub fn apply_windows_theme(
+    theme: Theme,
+    cfg: &ThemeConfig,
+    force_wallpaper: bool,
+) -> Result<bool, String> {
+    if !cfg.affect_apps && !cfg.affect_system && !force_wallpaper {
         return Ok(false);
     }
 
-    let key_wide = to_wide_null(PERSONALIZE_KEY);
-    let mut hkey: HKEY = std::ptr::null_mut();
-    // SAFETY: `key_wide` is null-terminated; opens user-level HKCU Personalize key.
-    let open_status = unsafe {
-        RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            key_wide.as_ptr(),
-            0,
-            KEY_READ | KEY_WRITE,
-            &mut hkey,
-        )
-    };
-    if open_status != ERROR_SUCCESS || hkey.is_null() {
-        return Err(format!("RegOpenKeyExW Personalize failed: {open_status}"));
-    }
-    let guard = RegKeyGuard(hkey);
-
-    let desired_dword: u32 = match theme {
-        Theme::Light => 1,
-        Theme::Dark => 0,
-    };
-
     let mut changed = false;
 
-    if cfg.affect_apps {
-        let apps_name = to_wide_null("AppsUseLightTheme");
-        if read_dword(guard.0, &apps_name) != Some(desired_dword) {
-            write_dword(guard.0, &apps_name, desired_dword)
-                .map_err(|e| format!("Failed writing AppsUseLightTheme: {e}"))?;
-            changed = true;
-        }
-    }
-
-    if cfg.affect_system {
-        let sys_name = to_wide_null("SystemUsesLightTheme");
-        if read_dword(guard.0, &sys_name) != Some(desired_dword) {
-            write_dword(guard.0, &sys_name, desired_dword)
-                .map_err(|e| format!("Failed writing SystemUsesLightTheme: {e}"))?;
-            changed = true;
-        }
-    }
-
-    if changed {
-        let immersive = to_wide_null("ImmersiveColorSet");
-        let mut _result: usize = 0;
-        // SAFETY: Broadcasts null-terminated L"ImmersiveColorSet" with SMTO_ABORTIFHUNG.
-        unsafe {
-            SendMessageTimeoutW(
-                HWND_BROADCAST,
-                WM_SETTINGCHANGE,
+    if cfg.affect_apps || cfg.affect_system {
+        let key_wide = to_wide_null(PERSONALIZE_KEY);
+        let mut hkey: HKEY = std::ptr::null_mut();
+        // SAFETY: `key_wide` is null-terminated; opens user-level HKCU Personalize key.
+        let open_status = unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                key_wide.as_ptr(),
                 0,
-                immersive.as_ptr() as isize,
-                SMTO_ABORTIFHUNG,
-                5_000,
-                &mut _result,
-            );
+                KEY_READ | KEY_WRITE,
+                &mut hkey,
+            )
+        };
+        if open_status != ERROR_SUCCESS || hkey.is_null() {
+            return Err(format!("RegOpenKeyExW Personalize failed: {open_status}"));
+        }
+        let guard = RegKeyGuard(hkey);
+
+        let desired_dword: u32 = match theme {
+            Theme::Light => 1,
+            Theme::Dark => 0,
+        };
+
+        if cfg.affect_apps {
+            let apps_name = to_wide_null("AppsUseLightTheme");
+            if read_dword(guard.0, &apps_name) != Some(desired_dword) {
+                write_dword(guard.0, &apps_name, desired_dword)
+                    .map_err(|e| format!("Failed writing AppsUseLightTheme: {e}"))?;
+                changed = true;
+            }
         }
 
+        if cfg.affect_system {
+            let sys_name = to_wide_null("SystemUsesLightTheme");
+            if read_dword(guard.0, &sys_name) != Some(desired_dword) {
+                write_dword(guard.0, &sys_name, desired_dword)
+                    .map_err(|e| format!("Failed writing SystemUsesLightTheme: {e}"))?;
+                changed = true;
+            }
+        }
+
+        if changed {
+            let immersive = to_wide_null("ImmersiveColorSet");
+            let mut _result: usize = 0;
+            // SAFETY: Broadcasts null-terminated L"ImmersiveColorSet" with SMTO_ABORTIFHUNG.
+            unsafe {
+                SendMessageTimeoutW(
+                    HWND_BROADCAST,
+                    WM_SETTINGCHANGE,
+                    0,
+                    immersive.as_ptr() as isize,
+                    SMTO_ABORTIFHUNG,
+                    5_000,
+                    &mut _result,
+                );
+            }
+        }
+    }
+
+    if changed || force_wallpaper {
         let wallpaper = match theme {
             Theme::Light => cfg.light_wallpaper.trim(),
             Theme::Dark => cfg.dark_wallpaper.trim(),
